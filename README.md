@@ -1,4 +1,4 @@
-# Obsidian SQL Runner
+# Inline SQL Runner
 
 An Obsidian Desktop plugin prototype for explicitly running SQL queries from Markdown. MongoDB queries compile to aggregation pipelines; SQL Server queries run through the native T-SQL adapter. SQL blocks are rendered with a Run button; running does not edit the note source.
 
@@ -12,7 +12,7 @@ From a local checkout run `npm install`, then `npm run build`. Copy `main.js`, `
 
 ## Configure
 
-Open **Settings → Community plugins → Obsidian SQL Runner**, set a password-vault master password, then add either a MongoDB or SQL Server connection. SQL Server connections take a host, TCP port (default 1433), optional default database, SQL login username, and password. TLS encryption and certificate validation are enabled by default. Passwords are encrypted before being saved. Unlock the vault after Obsidian restarts to use saved passwords. A default database is optional; choose one per block with `db=`. Use read-only database accounts and test the connection before saving it.
+Open **Settings → Community plugins → Inline SQL Runner**, set a password-vault master password, then add either a MongoDB or SQL Server connection. SQL Server connections take a host, TCP port (default 1433), optional default database, SQL login username, and password. TLS encryption and certificate validation are enabled by default. Passwords are encrypted before being saved. Unlock the vault after Obsidian restarts to use saved passwords. A default database is optional; choose one per block with `db=`. Use read-only database accounts and test the connection before saving it.
 
 Set note frontmatter:
 

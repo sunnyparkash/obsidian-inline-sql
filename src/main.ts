@@ -226,7 +226,7 @@ class ConnectionSettingsTab extends PluginSettingTab {
   constructor(app: App, private plugin: SqlRunnerPlugin) { super(app, plugin); }
   display() {
     const { containerEl } = this; containerEl.empty();
-    containerEl.createEl('h2', { text: 'Obsidian SQL Runner' });
+    containerEl.createEl('h2', { text: 'Inline SQL Runner' });
     containerEl.createEl('p', { text: 'Database passwords are encrypted with your master password before being saved. If you forget the master password, saved passwords cannot be recovered.' });
     const vaultSetting = new Setting(containerEl)
       .setName('Password vault')
