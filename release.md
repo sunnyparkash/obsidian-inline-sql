@@ -1,5 +1,21 @@
 # Release Notes
 
+## Version 0.1.1
+
+- **Date:** 2026-12-12
+- **Summary:** Align the plugin ID with Obsidian directory requirements and add the MIT license.
+- **Release type:** Patch
+
+### Features
+- None.
+
+### Improvements
+- Changed the plugin ID to `inline-sql`.
+- Added the MIT license file.
+
+### Fixes
+- None.
+
 ## Version 0.1.0
 
 - **Date:** 2026-12-12
