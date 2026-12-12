@@ -1,5 +1,26 @@
 # Release Notes
 
+## Version 0.1.4
+
+- **Date:** 2026-12-12
+- **Summary:** Address Obsidian review findings with searchable settings, safer SQL validation, and no query logging.
+- **Release type:** Patch
+- **GitHub release:** [Inline SQL Runner 0.1.4](https://github.com/sunnyparkash/obsidian-inline-sql/releases/tag/0.1.4)
+
+### Features
+- None.
+
+### Improvements
+- Migrated plugin settings to Obsidian's declarative, searchable settings API.
+- Removed console logging of SQL statements, database results, and errors.
+- Replaced untyped SQL parser AST handling with validated unknown values.
+- Reject MongoDB file-backed TLS certificate and OIDC URI options not supported by the plugin.
+
+### Fixes
+- Removed the plugin name from settings headings and refreshed settings with `update()`.
+- Wrapped asynchronous UI actions so event handlers do not return unhandled promises.
+- Added SQL Server query validation and row-limit tests.
+
 ## Version 0.1.3
 
 - **Date:** 2026-12-12

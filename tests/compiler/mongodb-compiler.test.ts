@@ -9,6 +9,19 @@ describe('MongoDB SQL compiler', () => {
     expect(result.pipeline).toContainEqual({ $project: { _id: 0, customerName: '$customerName', status: '$status' } });
   });
 
+  it('compiles LIMIT with OFFSET into a bounded skip and limit', () => {
+    const result = compileMongoSql('SELECT customerName FROM customers LIMIT 12 OFFSET 4');
+    expect(result.pipeline).toContainEqual({ $skip: 4 });
+    expect(result.pipeline).toContainEqual({ $limit: 12 });
+  });
+
+  it('compiles comma-form LIMIT offsets and preserves SELECT *', () => {
+    const result = compileMongoSql('SELECT * FROM customers LIMIT 4, 12');
+    expect(result.pipeline).toContainEqual({ $skip: 4 });
+    expect(result.pipeline).toContainEqual({ $limit: 12 });
+    expect(result.pipeline).not.toContainEqual(expect.objectContaining({ $project: expect.anything() }));
+  });
+
   it('rejects write statements', () => {
     expect(() => compileMongoSql("UPDATE customers SET status = 'x'")).toThrow(SqlCompileError);
   });

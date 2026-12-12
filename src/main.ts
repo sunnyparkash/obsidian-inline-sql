@@ -1,10 +1,16 @@
 import { App, MarkdownPostProcessorContext, Modal, Notice, Plugin, PluginSettingTab, Setting } from 'obsidian';
+import type { SettingDefinition, SettingDefinitionItem } from 'obsidian';
 import { MongoClient } from 'mongodb';
 import mssql from 'mssql';
 import { compileMongoSql } from './compiler/mongodb-compiler';
 import { prepareMssqlQuery } from './compiler/mssql-query';
 import { CredentialVault } from './connections/credential-vault';
+import { validateMongoConnectionUri } from './connections/mongodb-uri';
 import { DEFAULT_SETTINGS, DatabaseConnection, PluginSettings } from './types';
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
 
 export default class SqlRunnerPlugin extends Plugin {
   settings: PluginSettings = DEFAULT_SETTINGS;
@@ -12,7 +18,8 @@ export default class SqlRunnerPlugin extends Plugin {
   private credentialVault = new CredentialVault();
 
   async onload() {
-    this.settings = Object.assign({}, DEFAULT_SETTINGS, await this.loadData());
+    const storedSettings: unknown = await this.loadData();
+    this.settings = { ...DEFAULT_SETTINGS, ...(isRecord(storedSettings) ? storedSettings : {}) };
     if (!Array.isArray(this.settings.connections)) this.settings.connections = [];
     if (!this.settings.encryptedCredentials || typeof this.settings.encryptedCredentials !== 'object') this.settings.encryptedCredentials = {};
     let migratedCredentials = false;
@@ -106,20 +113,15 @@ export default class SqlRunnerPlugin extends Plugin {
     const status = bar.createSpan({ cls: 'sql-runner-status', text: unknown.length ? `Unknown options: ${unknown.join(', ')}` : 'Not run' });
     const run = bar.createEl('button', { text: 'Run query' });
     const output = el.createDiv({ cls: 'sql-runner-result' });
-    run.addEventListener('click', async () => {
-      const queryId = attrs.id ?? crypto.randomUUID();
-      const startedAt = performance.now();
-      let connectionName: string | undefined;
+    run.addEventListener('click', () => { void executeQuery(); });
+    const executeQuery = async () => {
       let databaseName: string | undefined;
-      let collectionName: string | undefined;
-      let pipeline: object[] | undefined;
       let dispatchedSql: string | undefined;
       output.empty(); status.setText('Running…'); run.disabled = true;
       try {
         const name = attrs.connection ?? this.app.metadataCache.getCache(ctx.sourcePath)?.frontmatter?.sqlConnection ?? this.settings.defaultConnection;
         const connection = this.settings.connections.find((item) => item.name === name && item.enabled);
         if (!connection) throw new Error('Choose an enabled connection using the connection= option or sqlConnection frontmatter.');
-        connectionName = connection.name;
         if (!connection.readOnly) throw new Error('This connection is not marked read-only.');
         const requestedMaxRows = Number(attrs.maxRows);
         const maxRows = Number.isFinite(requestedMaxRows) && requestedMaxRows > 0
@@ -151,16 +153,9 @@ export default class SqlRunnerPlugin extends Plugin {
           const queryStarted = performance.now();
           try {
             await pool.connect();
-            if (this.settings.debugMode) console.info('[Inline SQL Runner] SQL Server query dispatched', {
-              queryId, notePath: ctx.sourcePath, sourceSql: sql, dispatchedSql,
-              connection: connectionName, server: connection.server, database: databaseName
-            });
             const result = await pool.request().query(dispatchedSql);
             const docs = result.recordset ?? [];
             const durationMs = performance.now() - queryStarted;
-            if (this.settings.debugMode) console.info('[Inline SQL Runner] SQL Server query results', {
-              queryId, durationMs, rowCount: docs.length, results: docs
-            });
             status.setText(`Completed in ${Math.round(durationMs)} ms · ${docs.length} rows`);
             renderTable(output, docs);
           } finally { await pool.close().catch(() => {}); }
@@ -169,9 +164,8 @@ export default class SqlRunnerPlugin extends Plugin {
 
         if (!connection.uri) throw new Error('This MongoDB connection has no URI configured. Edit the connection in plugin settings.');
         const compiled = compileMongoSql(sql, maxRows);
-        pipeline = compiled.pipeline;
-        collectionName = compiled.collection;
         if (/@[^/]+@/.test(connection.uri)) throw new Error('Credentials in the connection URI are not supported. Enter credentials in the session credential field.');
+        validateMongoConnectionUri(connection.uri);
         const credential = await this.getSecret(connection.id);
         const client = new MongoClient(connection.uri, {
           appName: 'Inline SQL Runner', serverSelectionTimeoutMS: (connection.connectionTimeout ?? 10) * 1000,
@@ -183,33 +177,17 @@ export default class SqlRunnerPlugin extends Plugin {
           databaseName = attrs.db || connection.database;
           if (!databaseName) throw new Error('Specify a database with db= in this SQL block or set a default database for the connection.');
           const maxTimeMS = (Number(attrs.timeout) || connection.queryTimeout || 30) * 1000;
-          if (this.settings.debugMode) {
-            console.info('[Inline SQL Runner] MongoDB aggregation dispatched', {
-              queryId, notePath: ctx.sourcePath, sql, connection: connectionName,
-              database: databaseName, collection: collectionName, pipeline, maxTimeMS, allowDiskUse: false
-            });
-          }
           const docs = await client.db(databaseName).collection(compiled.collection).aggregate(compiled.pipeline, { maxTimeMS, allowDiskUse: false }).toArray();
           const durationMs = performance.now() - start;
-          if (this.settings.debugMode) {
-            console.info('[Inline SQL Runner] MongoDB query results', {
-              queryId, durationMs, rowCount: docs.length, results: docs
-            });
-          }
           status.setText(`Completed in ${Math.round(durationMs)} ms · ${docs.length} rows`);
           renderTable(output, docs);
         } finally { await client.close(); }
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
-        if (this.settings.debugMode) console.error('[Inline SQL Runner] Database query failed', {
-          queryId, notePath: ctx.sourcePath, sql, connection: connectionName,
-          database: databaseName, collection: collectionName, pipeline, dispatchedSql,
-          durationMs: performance.now() - startedAt, error: message
-        });
         status.setText('Query failed'); output.createEl('div', { cls: 'sql-runner-error', text: message });
       }
       finally { run.disabled = false; }
-    });
+    };
   }
 }
 
@@ -224,48 +202,114 @@ function renderTable(container: HTMLElement, rows: Record<string, unknown>[]) {
 
 class ConnectionSettingsTab extends PluginSettingTab {
   constructor(app: App, private plugin: SqlRunnerPlugin) { super(app, plugin); }
-  display() {
-    const { containerEl } = this; containerEl.empty();
-    new Setting(containerEl).setName('Inline SQL Runner').setHeading();
-    containerEl.createEl('p', { text: 'Database passwords are encrypted with your master password before being saved. If you forget the master password, saved passwords cannot be recovered.' });
-    const vaultSetting = new Setting(containerEl)
-      .setName('Password vault')
-      .setDesc(!this.plugin.hasCredentialVault ? 'Not configured. Set a master password to save encrypted database passwords.' : this.plugin.isCredentialVaultUnlocked ? 'Unlocked for this Obsidian session.' : 'Locked. Unlock it to use or edit saved passwords.');
-    if (!this.plugin.hasCredentialVault) {
-      vaultSetting.addButton((button) => button.setButtonText('Set master password').setCta().onClick(() => new PasswordVaultModal(this.app, this.plugin, true, () => this.display()).open()));
-    } else if (this.plugin.isCredentialVaultUnlocked) {
-      vaultSetting.addButton((button) => button.setButtonText('Lock').onClick(() => { this.plugin.lockCredentialVault(); this.display(); }));
-    } else {
-      vaultSetting.addButton((button) => button.setButtonText('Unlock').setCta().onClick(() => new PasswordVaultModal(this.app, this.plugin, false, () => this.display()).open()));
+  getSettingDefinitions(): SettingDefinitionItem[] {
+    const vaultDescription = !this.plugin.hasCredentialVault
+      ? 'Not configured. Set a master password to save encrypted database passwords.'
+      : this.plugin.isCredentialVaultUnlocked
+        ? 'Unlocked for this Obsidian session.'
+        : 'Locked. Unlock it to use or edit saved passwords.';
+    const connectionItems: SettingDefinition[] = this.plugin.settings.connections.map((connection) => ({
+      name: connection.name,
+      desc: connection.type === 'mssql' ? 'SQL Server connection.' : 'MongoDB connection.',
+      render: (setting) => {
+        setting.addButton((button) => button.setButtonText('Edit').onClick(() => { void this.editConnection(connection); }));
+        setting.addButton((button) => button.setButtonText('Delete').setDestructive().onClick(() => { void this.deleteConnection(connection); }));
+      }
+    }));
+
+    return [
+      {
+        type: 'group',
+        heading: 'General settings',
+        items: [
+          {
+            name: 'Password vault',
+            desc: vaultDescription,
+            render: (setting) => {
+              if (!this.plugin.hasCredentialVault) {
+                setting.addButton((button) => button.setButtonText('Set master password').setCta().onClick(() => new PasswordVaultModal(this.app, this.plugin, true, () => this.update()).open()));
+              } else if (this.plugin.isCredentialVaultUnlocked) {
+                setting.addButton((button) => button.setButtonText('Lock').onClick(() => { this.plugin.lockCredentialVault(); this.update(); }));
+              } else {
+                setting.addButton((button) => button.setButtonText('Unlock').setCta().onClick(() => new PasswordVaultModal(this.app, this.plugin, false, () => this.update()).open()));
+              }
+            }
+          },
+          {
+            name: 'Default connection',
+            desc: 'Used when a note has no sqlConnection frontmatter.',
+            control: { type: 'text', key: 'defaultConnection', defaultValue: '' }
+          }
+        ]
+      },
+      {
+        type: 'group',
+        heading: 'Database connections',
+        items: [
+          ...connectionItems,
+          {
+            name: 'Add MongoDB connection',
+            desc: 'URI credentials are rejected; use a read-only database account.',
+            action: () => new AddConnectionModal(this.app, (connection, password) => this.addConnection(connection, password)).open()
+          },
+          {
+            name: 'Add SQL Server connection',
+            desc: 'Uses encrypted transport and validates the server certificate by default.',
+            action: () => new SqlServerConnectionModal(this.app, (connection, password) => this.addConnection(connection, password)).open()
+          }
+        ]
+      }
+    ];
+  }
+
+  getControlValue(key: string): unknown {
+    if (key === 'defaultConnection') return this.plugin.settings.defaultConnection ?? '';
+    return undefined;
+  }
+
+  async setControlValue(key: string, value: unknown): Promise<void> {
+    if (key !== 'defaultConnection' || typeof value !== 'string') {
+      throw new Error(`Unsupported setting control "${key}".`);
     }
-    new Setting(containerEl).setName('Debug mode').setDesc('Log the SQL, generated MongoDB pipeline or dispatched SQL Server query, and returned rows to the Developer Tools console. These logs may contain sensitive query values and results.').addToggle((toggle) => toggle.setValue(this.plugin.settings.debugMode ?? false).onChange(async (value) => { this.plugin.settings.debugMode = value; await this.plugin.saveSettings(); }));
-    new Setting(containerEl).setName('Default connection').setDesc('Used when a note has no sqlConnection frontmatter.').addText((text) => text.setValue(this.plugin.settings.defaultConnection ?? '').onChange(async (value) => { this.plugin.settings.defaultConnection = value || undefined; await this.plugin.saveSettings(); }));
-    for (const c of this.plugin.settings.connections) {
-      new Setting(containerEl).setName(c.name)
-        .addButton((button) => button.setButtonText('Edit').onClick(async () => {
-          let password = '';
-          try { password = await this.plugin.getSecret(c.id); }
-          catch (error) { new Notice(error instanceof Error ? error.message : String(error)); return; }
-          const onSubmit = async (updated: DatabaseConnection, savedPassword: string) => {
-            await this.plugin.saveSecret(updated.id, savedPassword);
-            const index = this.plugin.settings.connections.findIndex((item) => item.id === c.id);
-            if (index >= 0) this.plugin.settings.connections[index] = updated;
-            await this.plugin.saveSettings();
-            this.display();
-          };
-          if (c.type === 'mssql') new SqlServerConnectionModal(this.app, onSubmit, c, password).open();
-          else new AddConnectionModal(this.app, onSubmit, c, password).open();
-        }))
-        .addButton((button) => button.setButtonText('Delete').setDestructive().onClick(async () => { this.plugin.settings.connections = this.plugin.settings.connections.filter((item) => item.id !== c.id); await this.plugin.deleteSecret(c.id); await this.plugin.saveSettings(); this.display(); }));
+    this.plugin.settings.defaultConnection = value || undefined;
+    await this.plugin.saveSettings();
+  }
+
+  private async addConnection(connection: DatabaseConnection, password: string): Promise<void> {
+    await this.plugin.saveSecret(connection.id, password);
+    this.plugin.settings.connections.push(connection);
+    await this.plugin.saveSettings();
+    this.update();
+  }
+
+  private async editConnection(connection: DatabaseConnection): Promise<void> {
+    let password = '';
+    try {
+      password = await this.plugin.getSecret(connection.id);
+    } catch (error) {
+      new Notice(error instanceof Error ? error.message : String(error));
+      return;
     }
-    const onAdd = async (connection: DatabaseConnection, password: string) => {
-      await this.plugin.saveSecret(connection.id, password);
-      this.plugin.settings.connections.push(connection);
+    const onSubmit = async (updated: DatabaseConnection, savedPassword: string): Promise<void> => {
+      await this.plugin.saveSecret(updated.id, savedPassword);
+      const index = this.plugin.settings.connections.findIndex((item) => item.id === connection.id);
+      if (index >= 0) this.plugin.settings.connections[index] = updated;
       await this.plugin.saveSettings();
-      this.display();
+      this.update();
     };
-    new Setting(containerEl).setName('Add MongoDB connection').setDesc('URI credentials are rejected; use a read-only database account.').addButton((button) => button.setButtonText('Add MongoDB').setCta().onClick(() => new AddConnectionModal(this.app, onAdd).open()));
-    new Setting(containerEl).setName('Add SQL Server connection').setDesc('Uses the Microsoft SQL Server driver with encrypted transport enabled by default.').addButton((button) => button.setButtonText('Add SQL Server').setCta().onClick(() => new SqlServerConnectionModal(this.app, onAdd).open()));
+    if (connection.type === 'mssql') new SqlServerConnectionModal(this.app, onSubmit, connection, password).open();
+    else new AddConnectionModal(this.app, onSubmit, connection, password).open();
+  }
+
+  private async deleteConnection(connection: DatabaseConnection): Promise<void> {
+    try {
+      this.plugin.settings.connections = this.plugin.settings.connections.filter((item) => item.id !== connection.id);
+      await this.plugin.deleteSecret(connection.id);
+      await this.plugin.saveSettings();
+      this.update();
+    } catch (error) {
+      new Notice(`Could not delete connection: ${error instanceof Error ? error.message : String(error)}`);
+    }
   }
 }
 
@@ -282,22 +326,26 @@ class PasswordVaultModal extends Modal {
     contentEl.createEl('p', { text: this.setup ? 'This password encrypts all saved database passwords. Keep it safe; it cannot be recovered.' : 'Enter your master password to decrypt saved database passwords for this session.' });
     new Setting(contentEl).setName('Master password').addText((text) => { text.inputEl.type = 'password'; text.onChange((value) => { this.password = value; }); });
     if (this.setup) new Setting(contentEl).setName('Confirm master password').addText((text) => { text.inputEl.type = 'password'; text.onChange((value) => { this.confirmation = value; }); });
-    new Setting(contentEl).addButton((button) => button.setButtonText('Cancel').onClick(() => this.close())).addButton((button) => button.setButtonText(this.setup ? 'Create vault' : 'Unlock').setCta().onClick(async () => {
-      if (!this.password) { new Notice('Enter the master password.'); return; }
-      if (this.setup && this.password.length < 12) { new Notice('Use a master password with at least 12 characters.'); return; }
-      if (this.setup && this.password !== this.confirmation) { new Notice('The master passwords do not match.'); return; }
-      button.setDisabled(true);
-      try {
-        if (this.setup) await this.plugin.setupCredentialVault(this.password);
-        else await this.plugin.unlockCredentialVault(this.password);
-        this.onComplete();
-        this.close();
-        new Notice(this.setup ? 'Encrypted password vault created and unlocked.' : 'Password vault unlocked.');
-      } catch (error) {
-        new Notice(error instanceof Error ? error.message : String(error));
-        button.setDisabled(false);
-      }
-    }));
+    new Setting(contentEl).addButton((button) => button.setButtonText('Cancel').onClick(() => this.close())).addButton((button) => {
+      button.setButtonText(this.setup ? 'Create vault' : 'Unlock').setCta();
+      const submit = async () => {
+        if (!this.password) { new Notice('Enter the master password.'); return; }
+        if (this.setup && this.password.length < 12) { new Notice('Use a master password with at least 12 characters.'); return; }
+        if (this.setup && this.password !== this.confirmation) { new Notice('The master passwords do not match.'); return; }
+        button.setDisabled(true);
+        try {
+          if (this.setup) await this.plugin.setupCredentialVault(this.password);
+          else await this.plugin.unlockCredentialVault(this.password);
+          this.onComplete();
+          this.close();
+          new Notice(this.setup ? 'Encrypted password vault created and unlocked.' : 'Password vault unlocked.');
+        } catch (error) {
+          new Notice(error instanceof Error ? error.message : String(error));
+          button.setDisabled(false);
+        }
+      };
+      button.onClick(() => { void submit(); });
+    });
   }
 
   onClose() { this.contentEl.empty(); this.password = ''; this.confirmation = ''; }
@@ -347,12 +395,12 @@ class SqlServerConnectionModal extends Modal {
     new Setting(contentEl).setName('Encrypt connection').setDesc('Enabled by default; server certificates are validated.').addToggle((toggle) => toggle.setValue(this.encrypt).onChange((value) => { this.encrypt = value; this.invalidateTest(); }));
     new Setting(contentEl).setName('Trust server certificate').setDesc('Only enable for a server using a self-signed certificate you trust.').addToggle((toggle) => toggle.setValue(this.trustServerCertificate).onChange((value) => { this.trustServerCertificate = value; this.invalidateTest(); }));
     new Setting(contentEl).setName('Connection enabled').addToggle((toggle) => toggle.setValue(this.enabled).onChange((value) => { this.enabled = value; }));
-    new Setting(contentEl).addButton((button) => button.setButtonText('Test connection').onClick(() => this.testConnection()));
+    new Setting(contentEl).addButton((button) => button.setButtonText('Test connection').onClick(() => { void this.testConnection(); }));
     this.testStatus = contentEl.createEl('p', { cls: 'sql-runner-status', text: 'Test the connection before saving it.' });
     new Setting(contentEl).addButton((button) => button.setButtonText('Cancel').onClick(() => this.close())).addButton((button) => {
       button.setButtonText(editing ? 'Save changes' : 'Add connection').setCta().setDisabled(true);
       this.setSaveDisabled = (disabled) => button.setDisabled(disabled);
-      button.onClick(async () => {
+      const saveConnection = async () => {
         const port = Number(this.port);
         if (!this.name || !this.server || !this.username) { new Notice('Enter a connection name, server, and SQL login username.'); return; }
         if (!Number.isInteger(port) || port < 1 || port > 65535) { new Notice('Enter a valid TCP port from 1 to 65535.'); return; }
@@ -366,7 +414,8 @@ class SqlServerConnectionModal extends Modal {
         button.setDisabled(true);
         try { await this.onSubmit(connection, this.password); this.close(); new Notice(editing ? `Connection “${this.name}” updated.` : `Connection “${this.name}” added.`); }
         catch (error) { new Notice(`Could not save SQL Server connection: ${error instanceof Error ? error.message : String(error)}`); button.setDisabled(!this.tested); }
-      });
+      };
+      button.onClick(() => { void saveConnection(); });
     });
   }
 
@@ -462,21 +511,22 @@ class AddConnectionModal extends Modal {
     new Setting(contentEl).setName('Database password').setDesc('Saved encrypted after a successful test. Set and unlock the password vault in settings first.').addText((text) => { text.inputEl.type = 'password'; text.setValue(this.password); text.onChange((value) => { this.password = value; this.invalidateTest(); }); });
     new Setting(contentEl).setName('Use TLS').addToggle((toggle) => toggle.setValue(this.tls).onChange((value) => { this.tls = value; this.invalidateTest(); }));
     new Setting(contentEl).setName('Connection enabled').addToggle((toggle) => toggle.setValue(this.enabled).onChange((value) => { this.enabled = value; }));
-    new Setting(contentEl).addButton((button) => button.setButtonText('Test connection').onClick(() => this.testConnection()));
+    new Setting(contentEl).addButton((button) => button.setButtonText('Test connection').onClick(() => { void this.testConnection(); }));
     this.testStatus = contentEl.createEl('p', { cls: 'sql-runner-status', text: 'Test the connection before adding it.' });
     new Setting(contentEl).addButton((button) => button.setButtonText('Cancel').onClick(() => this.close())).addButton((button) => {
       button.setButtonText(editing ? 'Save changes' : 'Add connection').setCta().setDisabled(true);
       this.setAddDisabled = (disabled) => button.setDisabled(disabled);
-      button.onClick(async () => {
-      if (!this.name || !this.uri) { new Notice('Enter a connection name and MongoDB URI.'); return; }
-      if (!this.tested) { new Notice('Test the connection successfully before adding it.'); return; }
-      if (!/^mongodb(?:\+srv)?:\/\//i.test(this.uri)) { new Notice('The URI must start with mongodb:// or mongodb+srv://.'); return; }
-      if (/@[^/]+@/.test(this.uri)) { new Notice('Remove the username and password from the URI; enter them in the fields above.'); return; }
-      const connection: DatabaseConnection = { id: this.existing?.id ?? crypto.randomUUID(), name: this.name, type: 'mongodb', uri: this.uri, database: this.database || undefined, username: this.username || undefined, tls: this.tls, readOnly: this.existing?.readOnly ?? true, maxRows: this.existing?.maxRows ?? 500, enabled: this.enabled };
-      button.setDisabled(true);
-      try { await this.onSubmit(connection, this.password); this.close(); new Notice(editing ? `Connection “${this.name}” updated.` : `Connection “${this.name}” added.`); }
-      catch (error) { new Notice(`Could not save connection: ${error instanceof Error ? error.message : String(error)}`); button.setDisabled(!this.tested); }
-      });
+      const saveConnection = async () => {
+        if (!this.name || !this.uri) { new Notice('Enter a connection name and MongoDB URI.'); return; }
+        if (!this.tested) { new Notice('Test the connection successfully before adding it.'); return; }
+        if (!/^mongodb(?:\+srv)?:\/\//i.test(this.uri)) { new Notice('The URI must start with mongodb:// or mongodb+srv://.'); return; }
+        if (/@[^/]+@/.test(this.uri)) { new Notice('Remove the username and password from the URI; enter them in the fields above.'); return; }
+        const connection: DatabaseConnection = { id: this.existing?.id ?? crypto.randomUUID(), name: this.name, type: 'mongodb', uri: this.uri, database: this.database || undefined, username: this.username || undefined, tls: this.tls, readOnly: this.existing?.readOnly ?? true, maxRows: this.existing?.maxRows ?? 500, enabled: this.enabled };
+        button.setDisabled(true);
+        try { await this.onSubmit(connection, this.password); this.close(); new Notice(editing ? `Connection “${this.name}” updated.` : `Connection “${this.name}” added.`); }
+        catch (error) { new Notice(`Could not save connection: ${error instanceof Error ? error.message : String(error)}`); button.setDisabled(!this.tested); }
+      };
+      button.onClick(() => { void saveConnection(); });
     });
   }
 
@@ -494,6 +544,12 @@ class AddConnectionModal extends Modal {
     }
     if (/@[^/]+@/.test(this.uri)) {
       this.testStatus?.setText('Remove username and password from the URI; enter them in the separate fields.');
+      return;
+    }
+    try {
+      validateMongoConnectionUri(this.uri);
+    } catch (error) {
+      this.testStatus?.setText(error instanceof Error ? error.message : String(error));
       return;
     }
     const testRun = ++this.testRun;
