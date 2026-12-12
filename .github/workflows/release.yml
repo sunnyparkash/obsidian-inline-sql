@@ -1,0 +1,67 @@
+name: Publish release
+
+on:
+  push:
+    tags:
+      - '*.*.*'
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Check out tagged source
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Type-check and test
+        run: |
+          npm run check
+          npm test
+
+      - name: Build and verify release assets
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          npm run build
+          node -e "const manifest = require('./manifest.json'); if (manifest.version !== process.env.RELEASE_TAG) throw new Error('Tag and manifest versions must match');"
+          mkdir release-assets
+          cp main.js manifest.json styles.css release-assets/
+          node <<'NODE'
+          const fs = require('node:fs');
+          const tag = process.env.RELEASE_TAG;
+          const lines = fs.readFileSync('release.md', 'utf8').split(/\r?\n/);
+          const start = lines.findIndex((line) => line.trim() === `## Version ${tag}`);
+          if (start < 0) throw new Error(`Missing release notes for ${tag}`);
+          let end = start + 1;
+          while (end < lines.length && !/^## Version /.test(lines[end])) end++;
+          fs.writeFileSync('release-notes.md', `${lines.slice(start, end).join('\n').trim()}\n`);
+          NODE
+
+      - name: Generate artifact attestations
+        uses: actions/attest@v4
+        with:
+          subject-path: 'release-assets/*'
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" release-assets/* \
+            --title "Inline SQL Runner $GITHUB_REF_NAME" \
+            --notes-file release-notes.md \
+            --latest

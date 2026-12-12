@@ -1,5 +1,24 @@
 # Release Notes
 
+## Version 0.1.3
+
+- **Date:** 2026-12-12
+- **Summary:** Upgrade the MongoDB driver, meet the current Obsidian runtime floor, and publish provenance-attested assets.
+- **Release type:** Patch
+- **GitHub release:** [Inline SQL Runner 0.1.3](https://github.com/sunnyparkash/obsidian-inline-sql/releases/tag/0.1.3)
+
+### Features
+- None.
+
+### Improvements
+- Upgraded the MongoDB Node.js driver to 7.10.0 and set the minimum Obsidian version to 1.16.1.
+- Generate and attest release assets from the tagged source in GitHub Actions.
+- Use Node's built-in module list instead of the deprecated `builtin-modules` package.
+
+### Fixes
+- Replaced the raw settings heading with an Obsidian `Setting` heading.
+- Removed the critical MongoDB driver advisory by upgrading to a patched version.
+
 ## Version 0.1.2
 
 - **Date:** 2026-12-12

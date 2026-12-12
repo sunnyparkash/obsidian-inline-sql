@@ -1,6 +1,6 @@
 # Inline SQL Runner
 
-An Obsidian Desktop plugin prototype for explicitly running SQL queries from Markdown. MongoDB queries compile to aggregation pipelines; SQL Server queries run through the native T-SQL adapter. SQL blocks are rendered with a Run button; running does not edit the note source.
+An Obsidian Desktop plugin prototype for explicitly running SQL queries from Markdown. Requires Obsidian 1.16.1 or later. MongoDB queries compile to aggregation pipelines; SQL Server queries run through the native T-SQL adapter. SQL blocks are rendered with a Run button; running does not edit the note source.
 
 ## Documentation
 

@@ -11,7 +11,9 @@ For each release, include:
 - A release type
 - Structured notes grouped by Features, Improvements, and Fixes
 - Ensure the release tag exactly matches `manifest.json`'s version (no `v` prefix).
-- Attach `main.js` and `manifest.json` as individual GitHub Release assets, plus `styles.css` when present. The ZIP can be included for manual installation.
+- Attach only `main.js`, `manifest.json`, and `styles.css` as individual GitHub Release assets. Do not attach ZIP archives or other unsupported files.
+- Build release assets from the tagged source in GitHub Actions and generate artifact attestations for the released files.
+- Confirm the release workflow succeeds and verify the tag, manifest version, and attested release assets before announcing the release.
 
 After the GitHub release is published, update the GitHub Wiki to match the shipped behavior:
 - Update any documentation pages affected by the release.

@@ -144,21 +144,21 @@ export default class SqlRunnerPlugin extends Plugin {
             options: {
               encrypt: connection.encrypt ?? true,
               trustServerCertificate: connection.trustServerCertificate ?? false,
-              appName: 'Obsidian SQL Runner'
+              appName: 'Inline SQL Runner'
             },
             pool: { max: 3, min: 0, idleTimeoutMillis: 30000 }
           });
           const queryStarted = performance.now();
           try {
             await pool.connect();
-            if (this.settings.debugMode) console.info('[Obsidian SQL Runner] SQL Server query dispatched', {
+            if (this.settings.debugMode) console.info('[Inline SQL Runner] SQL Server query dispatched', {
               queryId, notePath: ctx.sourcePath, sourceSql: sql, dispatchedSql,
               connection: connectionName, server: connection.server, database: databaseName
             });
             const result = await pool.request().query(dispatchedSql);
             const docs = result.recordset ?? [];
             const durationMs = performance.now() - queryStarted;
-            if (this.settings.debugMode) console.info('[Obsidian SQL Runner] SQL Server query results', {
+            if (this.settings.debugMode) console.info('[Inline SQL Runner] SQL Server query results', {
               queryId, durationMs, rowCount: docs.length, results: docs
             });
             status.setText(`Completed in ${Math.round(durationMs)} ms · ${docs.length} rows`);
@@ -174,7 +174,7 @@ export default class SqlRunnerPlugin extends Plugin {
         if (/@[^/]+@/.test(connection.uri)) throw new Error('Credentials in the connection URI are not supported. Enter credentials in the session credential field.');
         const credential = await this.getSecret(connection.id);
         const client = new MongoClient(connection.uri, {
-          appName: 'Obsidian SQL Runner', serverSelectionTimeoutMS: (connection.connectionTimeout ?? 10) * 1000,
+          appName: 'Inline SQL Runner', serverSelectionTimeoutMS: (connection.connectionTimeout ?? 10) * 1000,
           maxPoolSize: 3, tls: connection.tls,
           ...(connection.username ? { auth: { username: connection.username, password: credential } } : {})
         });
@@ -184,7 +184,7 @@ export default class SqlRunnerPlugin extends Plugin {
           if (!databaseName) throw new Error('Specify a database with db= in this SQL block or set a default database for the connection.');
           const maxTimeMS = (Number(attrs.timeout) || connection.queryTimeout || 30) * 1000;
           if (this.settings.debugMode) {
-            console.info('[Obsidian SQL Runner] MongoDB aggregation dispatched', {
+            console.info('[Inline SQL Runner] MongoDB aggregation dispatched', {
               queryId, notePath: ctx.sourcePath, sql, connection: connectionName,
               database: databaseName, collection: collectionName, pipeline, maxTimeMS, allowDiskUse: false
             });
@@ -192,7 +192,7 @@ export default class SqlRunnerPlugin extends Plugin {
           const docs = await client.db(databaseName).collection(compiled.collection).aggregate(compiled.pipeline, { maxTimeMS, allowDiskUse: false }).toArray();
           const durationMs = performance.now() - start;
           if (this.settings.debugMode) {
-            console.info('[Obsidian SQL Runner] MongoDB query results', {
+            console.info('[Inline SQL Runner] MongoDB query results', {
               queryId, durationMs, rowCount: docs.length, results: docs
             });
           }
@@ -201,7 +201,7 @@ export default class SqlRunnerPlugin extends Plugin {
         } finally { await client.close(); }
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
-        if (this.settings.debugMode) console.error('[Obsidian SQL Runner] Database query failed', {
+        if (this.settings.debugMode) console.error('[Inline SQL Runner] Database query failed', {
           queryId, notePath: ctx.sourcePath, sql, connection: connectionName,
           database: databaseName, collection: collectionName, pipeline, dispatchedSql,
           durationMs: performance.now() - startedAt, error: message
@@ -226,7 +226,7 @@ class ConnectionSettingsTab extends PluginSettingTab {
   constructor(app: App, private plugin: SqlRunnerPlugin) { super(app, plugin); }
   display() {
     const { containerEl } = this; containerEl.empty();
-    containerEl.createEl('h2', { text: 'Inline SQL Runner' });
+    new Setting(containerEl).setName('Inline SQL Runner').setHeading();
     containerEl.createEl('p', { text: 'Database passwords are encrypted with your master password before being saved. If you forget the master password, saved passwords cannot be recovered.' });
     const vaultSetting = new Setting(containerEl)
       .setName('Password vault')
@@ -256,7 +256,7 @@ class ConnectionSettingsTab extends PluginSettingTab {
           if (c.type === 'mssql') new SqlServerConnectionModal(this.app, onSubmit, c, password).open();
           else new AddConnectionModal(this.app, onSubmit, c, password).open();
         }))
-        .addButton((button) => button.setButtonText('Delete').setWarning().onClick(async () => { this.plugin.settings.connections = this.plugin.settings.connections.filter((item) => item.id !== c.id); await this.plugin.deleteSecret(c.id); await this.plugin.saveSettings(); this.display(); }));
+        .addButton((button) => button.setButtonText('Delete').setDestructive().onClick(async () => { this.plugin.settings.connections = this.plugin.settings.connections.filter((item) => item.id !== c.id); await this.plugin.deleteSecret(c.id); await this.plugin.saveSettings(); this.display(); }));
     }
     const onAdd = async (connection: DatabaseConnection, password: string) => {
       await this.plugin.saveSecret(connection.id, password);
@@ -380,7 +380,7 @@ class SqlServerConnectionModal extends Modal {
       password: this.password,
       connectionTimeout: 7000,
       requestTimeout: 7000,
-      options: { encrypt: this.encrypt, trustServerCertificate: this.trustServerCertificate, appName: 'Obsidian SQL Runner' },
+      options: { encrypt: this.encrypt, trustServerCertificate: this.trustServerCertificate, appName: 'Inline SQL Runner' },
       pool: { max: 1, min: 0, idleTimeoutMillis: 10000 }
     });
   }

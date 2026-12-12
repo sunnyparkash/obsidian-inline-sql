@@ -20,7 +20,9 @@ function fromBase64(value: string): Uint8Array {
 }
 
 function asArrayBuffer(bytes: Uint8Array): ArrayBuffer {
-  return bytes.slice().buffer as ArrayBuffer;
+  const buffer = new ArrayBuffer(bytes.byteLength);
+  new Uint8Array(buffer).set(bytes);
+  return buffer;
 }
 
 export class CredentialVault {
@@ -68,7 +70,7 @@ export class CredentialVault {
   }
 
   private ensureCrypto(): void {
-    if (!globalThis.crypto?.subtle) throw new Error('Web Crypto is unavailable. Passwords cannot be encrypted on this Obsidian runtime.');
+    if (!window.crypto?.subtle) throw new Error('Web Crypto is unavailable. Passwords cannot be encrypted on this Obsidian runtime.');
   }
 
   private async deriveKey(password: string, salt: Uint8Array, iterations: number): Promise<CryptoKey> {

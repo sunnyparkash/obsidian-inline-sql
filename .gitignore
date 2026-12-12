@@ -24,3 +24,5 @@ Thumbs.db
 /.github/prompts/*.md
 !/.github/prompts/
 !/.github/prompts/release.prompt.md
+!/.github/workflows/
+!/.github/workflows/*.yml
