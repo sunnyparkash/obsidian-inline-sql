@@ -5,6 +5,7 @@
 - **Date:** 2026-12-12
 - **Summary:** Initial prototype for running supported SQL against MongoDB and SQL Server from Obsidian.
 - **Release type:** Initial pre-release
+- **GitHub release:** [Obsidian SQL Runner 0.1.0](https://github.com/sunnyparkash/obsidian-inline-sql/releases/tag/0.1.0)
 
 ### Features
 - Added explicit SQL code-block execution in Obsidian notes.

@@ -10,6 +10,8 @@ For each release, include:
 - A concise summary
 - A release type
 - Structured notes grouped by Features, Improvements, and Fixes
+- Ensure the release tag exactly matches `manifest.json`'s version (no `v` prefix).
+- Attach `main.js` and `manifest.json` as individual GitHub Release assets, plus `styles.css` when present. The ZIP can be included for manual installation.
 
 After the GitHub release is published, update the GitHub Wiki to match the shipped behavior:
 - Update any documentation pages affected by the release.

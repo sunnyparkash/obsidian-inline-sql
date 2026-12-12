@@ -4,7 +4,7 @@ An Obsidian Desktop plugin prototype for explicitly running SQL queries from Mar
 
 ## Documentation
 
-Documentation is maintained in the [GitHub Wiki](https://github.com/sunnyparkash/obsidian-inline-sql/wiki): [Getting Started](https://github.com/sunnyparkash/obsidian-inline-sql/wiki/Getting-Started), [SQL Support](https://github.com/sunnyparkash/obsidian-inline-sql/wiki/SQL-Support), [Security](https://github.com/sunnyparkash/obsidian-inline-sql/wiki/Security), and [Publishing and Maintenance](https://github.com/sunnyparkash/obsidian-inline-sql/wiki/Publishing-and-Maintenance).
+Documentation is maintained in the [GitHub Wiki](https://github.com/sunnyparkash/obsidian-inline-sql/wiki): [Getting Started](https://github.com/sunnyparkash/obsidian-inline-sql/wiki/Getting-Started), [SQL Support](https://github.com/sunnyparkash/obsidian-inline-sql/wiki/SQL-Support), [Security](https://github.com/sunnyparkash/obsidian-inline-sql/wiki/Security), [Releases](https://github.com/sunnyparkash/obsidian-inline-sql/wiki/Releases), and [Publishing and Maintenance](https://github.com/sunnyparkash/obsidian-inline-sql/wiki/Publishing-and-Maintenance).
 
 ## Install and build
 
