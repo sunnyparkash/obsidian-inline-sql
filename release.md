@@ -5,6 +5,7 @@
 - **Date:** 2026-12-12
 - **Summary:** Align the plugin ID with Obsidian directory requirements and add the MIT license.
 - **Release type:** Patch
+- **GitHub release:** [Obsidian SQL Runner 0.1.1](https://github.com/sunnyparkash/obsidian-inline-sql/releases/tag/0.1.1)
 
 ### Features
 - None.
