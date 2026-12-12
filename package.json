@@ -1,6 +1,6 @@
 {
   "name": "obsidian-sql-runner",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Run a safe SQL subset against MongoDB from Obsidian notes.",
   "main": "main.js",
   "scripts": {

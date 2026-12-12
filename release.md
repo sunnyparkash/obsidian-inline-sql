@@ -1,5 +1,21 @@
 # Release Notes
 
+## Version 0.1.2
+
+- **Date:** 2026-12-12
+- **Summary:** Rename the plugin to meet Obsidian Community directory naming requirements.
+- **Release type:** Patch
+- **GitHub release:** [Inline SQL Runner 0.1.2](https://github.com/sunnyparkash/obsidian-inline-sql/releases/tag/0.1.2)
+
+### Features
+- None.
+
+### Improvements
+- Renamed the plugin display name to `Inline SQL Runner` in the manifest, README, and settings.
+
+### Fixes
+- Removed the prohibited `Obsidian` term from the plugin display name.
+
 ## Version 0.1.1
 
 - **Date:** 2026-12-12

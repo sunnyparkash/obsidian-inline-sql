@@ -1,7 +1,7 @@
 {
   "id": "inline-sql",
   "name": "Inline SQL Runner",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "minAppVersion": "1.5.0",
   "description": "Execute a supported SQL subset against MongoDB in Markdown notes.",
   "author": "Obsidian SQL Runner",
