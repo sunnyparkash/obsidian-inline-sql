@@ -13,7 +13,16 @@ describe('MongoDB SQL compiler', () => {
     expect(() => compileMongoSql("UPDATE customers SET status = 'x'")).toThrow(SqlCompileError);
   });
 
-  it('rejects joins rather than running only part of the query', () => {
-    expect(() => compileMongoSql('SELECT c.name FROM customers c JOIN orders o ON c.id = o.customerId')).toThrow(/JOIN/);
+  it('compiles a supported inner join', () => {
+    const result = compileMongoSql('SELECT c.name, o.id FROM customers c INNER JOIN orders o ON c.id = o.customerId');
+    expect(result.collection).toBe('customers');
+    expect(result.pipeline).toContainEqual({
+      $lookup: { from: 'orders', localField: 'id', foreignField: 'customerId', as: '__sql_join' }
+    });
+    expect(result.pipeline).toContainEqual({ $unwind: '$__sql_join' });
+  });
+
+  it('rejects unsupported outer joins rather than running only part of the query', () => {
+    expect(() => compileMongoSql('SELECT c.name FROM customers c LEFT JOIN orders o ON c.id = o.customerId')).toThrow(/Only INNER JOIN/);
   });
 });

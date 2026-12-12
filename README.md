@@ -2,9 +2,9 @@
 
 An Obsidian Desktop plugin prototype for explicitly running SQL queries from Markdown. MongoDB queries compile to aggregation pipelines; SQL Server queries run through the native T-SQL adapter. SQL blocks are rendered with a Run button; running does not edit the note source.
 
-## Documentation site
+## Documentation
 
-The static documentation site is in [`docs/`](docs/). To publish it on GitHub Pages, set the repository’s Pages source to the release branch and the `/docs` folder. See the [publishing guide](docs/publishing.html).
+Documentation is maintained in the [GitHub Wiki](https://github.com/sunnyparkash/obsidian-inline-sql/wiki): [Getting Started](https://github.com/sunnyparkash/obsidian-inline-sql/wiki/Getting-Started), [SQL Support](https://github.com/sunnyparkash/obsidian-inline-sql/wiki/SQL-Support), [Security](https://github.com/sunnyparkash/obsidian-inline-sql/wiki/Security), and [Publishing and Maintenance](https://github.com/sunnyparkash/obsidian-inline-sql/wiki/Publishing-and-Maintenance).
 
 ## Install and build
 
