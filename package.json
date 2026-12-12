@@ -1,0 +1,32 @@
+{
+  "name": "obsidian-sql-runner",
+  "version": "0.1.0",
+  "description": "Run a safe SQL subset against MongoDB from Obsidian notes.",
+  "main": "main.js",
+  "scripts": {
+    "dev": "node esbuild.config.mjs",
+    "build": "node esbuild.config.mjs production",
+    "check": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "keywords": [
+    "obsidian",
+    "sql",
+    "mongodb"
+  ],
+  "license": "MIT",
+  "devDependencies": {
+    "@types/mssql": "^12.3.2",
+    "@types/node": "^22.0.0",
+    "builtin-modules": "^3.3.0",
+    "esbuild": "^0.24.0",
+    "obsidian": "latest",
+    "typescript": "^5.7.0",
+    "vitest": "^2.1.0"
+  },
+  "dependencies": {
+    "mongodb": "^6.12.0",
+    "mssql": "^11.0.3",
+    "node-sql-parser": "^5.3.8"
+  }
+}

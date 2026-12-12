@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="description" content="Security design and credential handling in Obsidian SQL Runner."><title>Security — Obsidian SQL Runner</title><link rel="stylesheet" href="styles.css"></head>
+<body>
+  <header class="topbar"><div class="wrap nav"><a class="brand" href="index.html"><span class="brand-mark">SQL</span><span>Obsidian SQL Runner</span></a><nav class="nav-links" aria-label="Main navigation"><a href="getting-started.html">Get started</a><a href="sql-support.html">SQL support</a><a aria-current="page" href="security.html">Security</a><a href="publishing.html">GitHub Pages</a></nav></div></header>
+  <section class="page-hero"><div class="wrap"><span class="eyebrow">Security guide</span><h1>Protect your connections</h1><p>Understand how credentials, query execution, and database output are handled before connecting a vault to a database.</p></div></section>
+  <main class="wrap doc-layout">
+    <aside class="toc"><strong>On this page</strong><a href="#passwords">Password vault</a><a href="#database">Database access</a><a href="#queries">Query execution</a><a href="#debugging">Debug logs</a><a href="#limits">Limits</a></aside>
+    <article class="prose">
+      <h2 id="passwords">Password vault</h2><p>Saved database passwords are encrypted with AES-GCM. The encryption key is derived from the master password using PBKDF2 and a random salt. A fresh random initialization vector is used for each encrypted credential. Only encrypted credential records and vault metadata are written to plugin settings.</p>
+      <p>The master password is not stored. You must unlock the vault after Obsidian restarts. If you forget the master password, saved database passwords cannot be recovered. The key exists in memory while unlocked; lock the vault from settings when finished.</p>
+      <div class="note"><strong>Encryption at rest is not endpoint protection.</strong> A compromised computer, malicious plugin, or process inspecting Obsidian while the vault is unlocked may access credentials or query results.</div>
+      <h2 id="database">Database access</h2><ul><li>Create a dedicated database account with read-only permissions.</li><li>Use TLS for remote MongoDB. SQL Server transport encryption and certificate validation are enabled by default.</li><li>Do not embed credentials in connection URIs, SQL blocks, YAML frontmatter, or notes.</li><li>SQL Server’s <em>Trust server certificate</em> option disables certificate identity validation; use it only for a certificate configuration you control and trust.</li></ul>
+      <h2 id="queries">Query execution</h2><p>Queries run only after the user clicks Run. Writes and multiple statements are rejected. MongoDB receives a bounded aggregation pipeline; SQL Server gets a bounded SELECT through a server-side row cap. Timeouts are applied at the database-driver request level.</p>
+      <h2 id="debugging">Debug logs</h2><p>Debug mode logs source SQL, the generated MongoDB pipeline or dispatched SQL Server statement, and query results to the Developer Tools console. Logs can include identifiers, literal values, personal data, and full result documents. Keep debug mode off during normal use and clear or avoid sharing logs that contain sensitive data.</p>
+      <h2 id="limits">Scope and limitations</h2><p>This is a desktop-only community plugin prototype and has not undergone a security audit. SQL validation is defense in depth, not a replacement for database permissions. MongoDB null/missing-field semantics and BSON formatting have known limitations. See <a href="sql-support.html">SQL support</a> for the current query subset.</p>
+    </article>
+  </main>
+  <footer class="footer"><div class="wrap footer-inner"><span>Use read-only credentials wherever possible.</span><span><a href="getting-started.html">Setup</a> · <a href="sql-support.html">SQL support</a></span></div></footer>
+</body>
+</html>

@@ -1,0 +1,19 @@
+import type { CredentialVaultMetadata, EncryptedCredential } from './connections/credential-vault';
+
+export type DatabaseConnection = {
+  id: string; name: string; type: 'mongodb' | 'mssql'; uri?: string; server?: string; port?: number; database?: string;
+  username?: string; tls?: boolean; connectionTimeout?: number; queryTimeout?: number;
+  encrypt?: boolean; trustServerCertificate?: boolean;
+  readOnly: boolean; maxRows: number; enabled: boolean;
+};
+export type SqlBlockOptions = { connection?: string; db?: string; id?: string; result?: string; timeout?: number; maxRows?: number };
+export type QueryResult = { columns: string[]; rows: Record<string, unknown>[]; durationMs: number; executedAt: number };
+export type PluginSettings = {
+  connections: DatabaseConnection[];
+  defaultConnection?: string;
+  debugMode?: boolean;
+  credentialVault?: CredentialVaultMetadata;
+  encryptedCredentials?: Record<string, EncryptedCredential>;
+};
+export const DEFAULT_SETTINGS: PluginSettings = { connections: [] };
+

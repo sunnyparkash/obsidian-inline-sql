@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="description" content="SQL compatibility details for MongoDB and SQL Server in Obsidian SQL Runner."><title>SQL support — Obsidian SQL Runner</title><link rel="stylesheet" href="styles.css"></head>
+<body>
+  <header class="topbar"><div class="wrap nav"><a class="brand" href="index.html"><span class="brand-mark">SQL</span><span>Obsidian SQL Runner</span></a><nav class="nav-links" aria-label="Main navigation"><a href="getting-started.html">Get started</a><a aria-current="page" href="sql-support.html">SQL support</a><a href="security.html">Security</a><a href="publishing.html">GitHub Pages</a></nav></div></header>
+  <section class="page-hero"><div class="wrap"><span class="eyebrow">Compatibility reference</span><h1>SQL support</h1><p>MongoDB and SQL Server use different execution paths. This page describes what each adapter accepts today.</p></div></section>
+  <main class="wrap doc-layout">
+    <aside class="toc"><strong>On this page</strong><a href="#mongodb">MongoDB</a><a href="#sql-server">SQL Server</a><a href="#examples">Examples</a><a href="#semantics">Data semantics</a></aside>
+    <article class="prose">
+      <div class="note"><strong>This is not full SQL compatibility.</strong> Unsupported queries should fail with an error rather than run partially. Only one read-only statement is accepted per block.</div>
+      <h2 id="mongodb">MongoDB SQL subset</h2><p>MongoDB queries are parsed as SQL and compiled into aggregation pipelines. One collection is queried at a time unless using the supported simple inner join.</p>
+      <div class="table-wrap"><table><thead><tr><th>Feature</th><th>Status</th><th>Details</th></tr></thead><tbody>
+        <tr><td><code>SELECT *</code>, scalar field projection</td><td><span class="status">Supported</span></td><td>One collection. Use explicit fields for predictable output.</td></tr>
+        <tr><td><code>WHERE</code></td><td><span class="status">Supported</span></td><td>Scalar comparisons, AND, OR, NOT, LIKE, NOT LIKE, IS NULL, IS NOT NULL.</td></tr>
+        <tr><td>Ordering and paging</td><td><span class="status">Supported</span></td><td>ORDER BY, LIMIT, OFFSET. A configured maximum is enforced in the pipeline.</td></tr>
+        <tr><td>INNER JOIN</td><td><span class="status partial">Limited</span></td><td>One join between two collections; one qualified equality in ON. LEFT/RIGHT/FULL/CROSS joins are not supported.</td></tr>
+        <tr><td>Aliases</td><td><span class="status partial">Limited</span></td><td>Projection aliases work. Qualified joined fields without AS are output with names such as <code>r_code</code>.</td></tr>
+        <tr><td>Aggregates, GROUP BY, DISTINCT</td><td><span class="status no">Not supported</span></td><td>COUNT, SUM, AVG, MIN, MAX, GROUP BY, and DISTINCT are not implemented.</td></tr>
+        <tr><td>Expressions</td><td><span class="status no">Not supported</span></td><td>Arithmetic and CASE expressions are not implemented.</td></tr>
+        <tr><td>Other statements</td><td><span class="status no">Rejected</span></td><td>Writes, DDL, multiple statements, CTEs, subqueries, UNION, and window functions.</td></tr>
+      </tbody></table></div>
+      <h3>MongoDB join example</h3><pre><code>SELECT r.code AS roleCode, t.code AS tenantCode
+FROM roletypes r
+INNER JOIN tenants t ON r.tenant = t._id;</code></pre><p>This compiles to <code>$lookup</code> and <code>$unwind</code>. Both join keys must be qualified. MongoDB values keep their BSON types; a quoted ObjectId is a string and is not automatically converted to an ObjectId.</p>
+      <h2 id="sql-server">SQL Server</h2><p>SQL Server receives native T-SQL after parsing and read-only validation. The plugin inserts or clamps a row cap before dispatch, so queries without an explicit cap are still bounded.</p>
+      <ul><li>One SELECT statement per block.</li><li>Standard SQL Server SELECT features, joins, expressions, and aggregates are passed through as native T-SQL when accepted by the parser.</li><li>CTEs are currently rejected by the read-only validator.</li><li>Numeric TOP and OFFSET … FETCH NEXT are supported. TOP PERCENT and OFFSET without FETCH are rejected.</li><li>Writes, SELECT INTO, DDL, and multiple statements are rejected.</li><li>Use SQL Server syntax. For example, use TOP rather than MongoDB’s LIMIT when targeting SQL Server.</li></ul>
+      <h2 id="examples">Database and block selection</h2><p>Connection priority: block <code>connection=</code>, note frontmatter <code>sqlConnection</code>, then the plugin default connection. Database priority: block <code>db=</code>, then connection default database.</p>
+      <pre><code>```sql connection=reporting db=Sales maxRows=250 timeout=20
+SELECT TOP (50) OrderId, Amount
+FROM dbo.Orders
+ORDER BY OrderDate DESC;
+```</code></pre>
+      <h2 id="semantics">Data and type semantics</h2><p>MongoDB is document-based rather than relational. Nested fields use dot notation. Arrays and BSON values are displayed using their driver representation; ObjectId, Decimal128, Long, Binary, and dates do not yet have specialized display formatting. SQL NULL and missing MongoDB fields are not equivalent in every query case.</p><p>SQL Server result values use the driver’s JavaScript representations. Large numeric values and binary values may need a future type-specific renderer.</p>
+    </article>
+  </main>
+  <footer class="footer"><div class="wrap footer-inner"><span>Compatibility can change between releases.</span><span><a href="getting-started.html">Get started</a> · <a href="security.html">Security</a></span></div></footer>
+</body>
+</html>

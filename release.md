@@ -1,0 +1,26 @@
+# Release Notes
+
+## Version 0.1.0
+
+- **Date:** 2026-12-12
+- **Summary:** Initial prototype for running supported SQL against MongoDB and SQL Server from Obsidian.
+- **Release type:** Major
+
+### Features
+- Added explicit SQL code-block execution in Obsidian notes.
+- Added MongoDB and SQL Server connections.
+- Added SQL block options for connection, database, timeout, and maximum row count.
+- Added an AES-GCM credential vault protected by a master password.
+- Added packaged plugin artifacts and a static documentation site.
+
+### Improvements
+- Added MongoDB support for projections, joins, filtering, ordering, limits, and offsets.
+- Added native SQL Server `SELECT` execution with server-side row limits.
+- Added credential migration and vault lock controls.
+- Added repository release and credential-safety guidance.
+
+### Fixes
+- Rejected MongoDB URIs containing embedded credentials.
+- Redacted database credentials from connection-test errors.
+- Prevented HTML injection in rendered result tables.
+- Rejected write statements and multiple SQL statements.

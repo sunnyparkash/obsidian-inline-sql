@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="description" content="Install Obsidian SQL Runner, configure a password vault and database connection, and run your first query."><title>Get started — Obsidian SQL Runner</title><link rel="stylesheet" href="styles.css"></head>
+<body>
+  <header class="topbar"><div class="wrap nav"><a class="brand" href="index.html"><span class="brand-mark">SQL</span><span>Obsidian SQL Runner</span></a><nav class="nav-links" aria-label="Main navigation"><a aria-current="page" href="getting-started.html">Get started</a><a href="sql-support.html">SQL support</a><a href="security.html">Security</a><a href="publishing.html">GitHub Pages</a></nav></div></header>
+  <section class="page-hero"><div class="wrap"><span class="eyebrow">Setup guide</span><h1>Get started</h1><p>Install the release, create a password vault, configure a database, and run a query from a note.</p></div></section>
+  <main class="wrap doc-layout">
+    <aside class="toc"><strong>On this page</strong><a href="#requirements">Requirements</a><a href="#install">Install</a><a href="#connections">Connections</a><a href="#frontmatter">Choose a connection</a><a href="#write-a-query">Run a query</a><a href="#debug">Debugging</a></aside>
+    <article class="prose">
+      <h2 id="requirements">Requirements</h2>
+      <ul><li>Obsidian Desktop. Mobile is not supported.</li><li>A MongoDB or Microsoft SQL Server instance reachable from your computer.</li><li>A database account with read-only access is strongly recommended.</li></ul>
+      <h2 id="install">Install from a release</h2>
+      <ol class="steps"><li>Download the release ZIP from the project’s GitHub Releases page.</li><li>Extract <code>main.js</code>, <code>manifest.json</code>, and <code>styles.css</code> into <code>&lt;vault&gt;/.obsidian/plugins/obsidian-sql-runner/</code>. Create that folder if needed.</li><li>In Obsidian, open <strong>Settings → Community plugins</strong>, refresh installed plugins if needed, and enable <strong>Obsidian SQL Runner</strong>.</li></ol>
+      <pre><code>&lt;vault&gt;/.obsidian/plugins/obsidian-sql-runner/&#10;├── main.js&#10;├── manifest.json&#10;└── styles.css</code></pre>
+      <h2 id="connections">Configure a connection</h2>
+      <h3>Password vault</h3><p>In plugin settings, choose <strong>Set master password</strong>. Use at least 12 characters. The master password is not stored. You must unlock the vault after Obsidian restarts to use saved database passwords. If you lose the master password, saved passwords cannot be recovered.</p>
+      <h3>MongoDB</h3><p>Choose <strong>Add MongoDB</strong>. Enter a name, a URI without username or password, and separate username/password fields. You can leave the default database blank and set <code>db=</code> on each query. TLS is optional in the connection form; keep certificate validation enabled.</p>
+      <div class="table-wrap"><table><thead><tr><th>Deployment</th><th>URI example</th></tr></thead><tbody><tr><td>Local</td><td><code>mongodb://localhost:27017</code></td></tr><tr><td>Remote host</td><td><code>mongodb://db.example.com:27017</code></td></tr><tr><td>Atlas</td><td><code>mongodb+srv://cluster0.example.mongodb.net</code></td></tr></tbody></table></div>
+      <h3>Microsoft SQL Server</h3><p>Choose <strong>Add SQL Server</strong>. Enter the server host, TCP port (usually <code>1433</code>), optional default database, SQL login username, and password. The driver uses encrypted transport and validates the server certificate by default. Only enable <em>Trust server certificate</em> when you understand and trust the certificate configuration.</p>
+      <p>For either type, use <strong>Test connection</strong> before saving. Passwords are encrypted with the password vault when saved.</p>
+      <h2 id="frontmatter">Choose a connection</h2><p>Set a note-wide default connection in YAML frontmatter:</p>
+      <pre><code>---&#10;sqlConnection: analytics&#10;---</code></pre>
+      <p>A block can choose a different connection or database. Block settings take precedence over note frontmatter for the connection; the connection’s configured default database is used if <code>db=</code> is omitted.</p>
+      <pre><code>```sql connection=reporting db=directory maxRows=100&#10;SELECT TOP (100) name&#10;FROM dbo.Users;&#10;```</code></pre>
+      <h2 id="write-a-query">Run a query</h2><p>For MongoDB, write SQL from the supported subset:</p>
+      <pre><code>```sql connection=analytics db=store&#10;SELECT customerName, status&#10;FROM customers&#10;WHERE status = 'Active'&#10;ORDER BY customerName&#10;LIMIT 100;&#10;```</code></pre>
+      <p>For SQL Server, write native T-SQL:</p>
+      <pre><code>```sql connection=reporting db=Sales&#10;SELECT TOP (100) CustomerName, Status&#10;FROM dbo.Customers&#10;WHERE Status = 'Active'&#10;ORDER BY CustomerName;&#10;```</code></pre>
+      <p>Click <strong>Run query</strong>. Results appear directly below the block. Supported block attributes: <code>connection</code>, <code>db</code>, <code>id</code>, <code>result</code>, <code>timeout</code>, and <code>maxRows</code>. Unknown attributes are reported in the block status.</p>
+      <h2 id="debug">Debugging</h2><p>Turn on <strong>Debug mode</strong> in plugin settings, then open Developer Tools (<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>I</kbd>) and select the Console. Logs show source SQL, the MongoDB pipeline or dispatched SQL Server query, target database, timing, and returned rows.</p>
+      <div class="note"><strong>Debug logs may include sensitive data.</strong> Query literals and result rows are printed to the console. Turn Debug mode off when you finish troubleshooting.</div>
+    </article>
+  </main>
+  <footer class="footer"><div class="wrap footer-inner"><span>Obsidian SQL Runner</span><span><a href="index.html">Documentation home</a> · <a href="sql-support.html">SQL compatibility</a></span></div></footer>
+</body>
+</html>
