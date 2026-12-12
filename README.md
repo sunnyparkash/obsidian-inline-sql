@@ -8,7 +8,7 @@ Documentation is maintained in the [GitHub Wiki](https://github.com/sunnyparkash
 
 ## Install and build
 
-This project is not yet published. From a local checkout run `npm install`, then `npm run build`. Copy `main.js`, `manifest.json`, and `styles.css` into `<vault>/.obsidian/plugins/obsidian-sql-runner/` and enable the plugin in Obsidian.
+From a local checkout run `npm install`, then `npm run build`. Copy `main.js`, `manifest.json`, and `styles.css` into `<vault>/.obsidian/plugins/inline-sql/` and enable the plugin in Obsidian.
 
 ## Configure
 
