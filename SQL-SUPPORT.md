@@ -8,6 +8,7 @@ The parser is AST-based (`node-sql-parser`) and the compiler accepts only a deli
 | One `INNER JOIN` between two collections using a qualified field equality | Supported via MongoDB `$lookup`; aliases must qualify both join keys |
 | `SELECT *` and scalar field projection | Supported |
 | `WHERE` scalar comparisons, `AND`, `OR`, `NOT` | Supported |
+| `IN` / `NOT IN` value lists | Supported |
 | `LIKE` / `NOT LIKE` basic `%` and `_` patterns | Supported |
 | `IS NULL` / `IS NOT NULL` | Partial; missing and explicit null semantics differ |
 | `ORDER BY`, `LIMIT`, `OFFSET` | Supported |

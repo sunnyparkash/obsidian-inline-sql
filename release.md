@@ -1,5 +1,26 @@
 # Release Notes
 
+## Version 0.1.12
+
+- **Date:** 2026-12-12
+- **Summary:** Add reusable note-scoped results, frontmatter defaults, direct SQL editing, and expanded result export controls.
+- **Release type:** Patch
+- **GitHub release:** [Inline SQL Runner 0.1.12](https://github.com/sunnyparkash/obsidian-inline-sql/releases/tag/0.1.12)
+
+### Features
+- Store successful query results in memory and reference them from later SQL blocks in the same note.
+- Support stored result tables, column lists, and first-row scalar values for MongoDB and SQL Server.
+- Add grouped connections with selectable environments and customizable environment colors.
+
+### Improvements
+- Add note-level connection, group, environment, and database defaults, with block-level overrides.
+- Make SQL blocks directly editable with automatic note saving.
+- Add Table/JSON result views and TSV, JSON, fixed-width text, and Markdown table copy formats.
+
+### Fixes
+- Show inline errors for missing stored results instead of sending incomplete queries to the database.
+- Accept `store=name` flags and display the stored result name in the footer.
+
 ## Version 0.1.4
 
 - **Date:** 2026-12-12

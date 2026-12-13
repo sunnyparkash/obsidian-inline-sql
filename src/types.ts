@@ -2,11 +2,12 @@ import type { CredentialVaultMetadata, EncryptedCredential } from './connections
 
 export type DatabaseConnection = {
   id: string; name: string; type: 'mongodb' | 'mssql'; uri?: string; server?: string; port?: number; database?: string;
+  group?: string; environment?: string; environmentColor?: string;
   username?: string; tls?: boolean; connectionTimeout?: number; queryTimeout?: number;
   encrypt?: boolean; trustServerCertificate?: boolean;
   readOnly: boolean; maxRows: number; enabled: boolean;
 };
-export type SqlBlockOptions = { connection?: string; db?: string; id?: string; result?: string; timeout?: number; maxRows?: number };
+export type SqlBlockOptions = { connection?: string; group?: string; env?: string; db?: string; id?: string; result?: string; timeout?: number; maxRows?: number };
 export type QueryResult = { columns: string[]; rows: Record<string, unknown>[]; durationMs: number; executedAt: number };
 export type PluginSettings = {
   connections: DatabaseConnection[];

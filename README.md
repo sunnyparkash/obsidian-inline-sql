@@ -21,6 +21,17 @@ Set note frontmatter:
 ```yaml
 ---
 sqlConnection: analytics
+sqlDb: directory
+---
+```
+
+For grouped connections, use `sqlGroup` and `sqlEnv` instead of `sqlConnection`:
+
+```yaml
+---
+sqlGroup: reporting
+sqlEnv: qa
+sqlDb: directory
 ---
 ```
 
@@ -34,14 +45,33 @@ ORDER BY customerName
 LIMIT 100;
 ```
 
-An individual block may select another connection or database with ` ```sql connection=reporting db=directory maxRows=100 ` (without the spaces around the fence). Current block options: `connection`, `db`, `id`, `result`, `timeout`, `maxRows`. The database may be supplied per block; otherwise the connection's configured default database is used. Unknown options are surfaced as a warning. Query execution is always user-triggered.
+Connections can remain standalone or be assigned a group and environment in the connection form. For example, group `openage` with environments `dev`, `qa`, and `prod` creates selectable connections such as `openage:qa`; an omitted environment is `default`. Each environment can have its own badge color.
+
+A block may select a connection, group/environment, or database with ` ```sql group=openage env=qa db=directory maxRows=100 ` (without the spaces around the fence). Use `connection=reporting` to select an exact connection; it takes precedence over `group=` and `env=`. If `env=` is omitted, the group's `default` environment is used. A grouped block has an environment selector; changing it only changes the selected connection and clears the previous result. Click **Run query** to execute against the newly selected environment. Other block options are `db`, `id`, `result`, `timeout`, and `maxRows`. Note frontmatter keys `sqlConnection`, `sqlGroup`, `sqlEnv`, and `sqlDb` provide per-note defaults (`sqlDatabase` is also accepted instead of `sqlDb`). A block's `connection=`, `group=`, `env=`, or `db=` value overrides the corresponding frontmatter value. The database otherwise falls back to the connection's configured default. Unknown options are surfaced as a warning. Query execution is always user-triggered.
+
+## Reusing results in a note
+
+Give a block a `store=name` fence flag to keep its successful result in memory for other SQL blocks in the same note. Use `FROM @name` or `JOIN @name` as a table, or `@name.column` as a column list (for example inside `IN (...)`). `@name.first.column` selects the first stored value as a scalar. Run the defining block before blocks that use it; missing references are shown as inline errors.
+
+```sql store=user_stats
+SELECT user_id, amount
+FROM orders;
+```
+
+```sql
+SELECT * FROM @user_stats WHERE amount > 100;
+```
+
+The cache is in-memory only, scoped to the note path, and cleared when the note closes or the plugin unloads. Re-running a store block replaces its prior result. `refresh: true` is accepted for forward compatibility, but v1 uses the last stored result and does not re-run its defining block. MongoDB stored table references use the server's `$documents` aggregation stage (MongoDB 6.0+); the normal SQL subset and read-only restrictions still apply.
+
+Edit SQL directly in the code field; changes are saved to the note automatically as you type. Click **Run query** to execute the current SQL. Results default to Table view; use the footer's Table/JSON selector to change the view. Click a table header to sort ascending, descending, or clear sorting; sorting is client-side and also applies when copying. The footer's **Copy** controls export TSV, JSON, fixed-width text, or a Markdown table. **With Header** applies to TSV and fixed-width text; JSON objects include field names, and Markdown tables require a header row. In Table view, right-click a row or cell for additional copy actions. Query status, stored result name, and row/time summary appear in the footer.
 
 ## Current SQL subset
 
-MongoDB supports one-collection `SELECT`, field projection and `SELECT *`, a basic two-collection `INNER JOIN` on equality, basic scalar comparisons, `AND`/`OR`/`NOT`, `LIKE`, simple `IS NULL`, `ORDER BY`, `LIMIT`, and `OFFSET`. SQL Server runs native T-SQL after validating one read-only `SELECT` and injecting a server-side row cap. See [SQL-SUPPORT.md](SQL-SUPPORT.md) for compatibility details. The plugin does not claim full cross-database SQL compatibility.
+MongoDB supports one-collection `SELECT`, field projection and `SELECT *`, a basic two-collection `INNER JOIN` on equality, basic scalar comparisons, `IN`/`NOT IN`, `AND`/`OR`/`NOT`, `LIKE`, simple `IS NULL`, `ORDER BY`, `LIMIT`, and `OFFSET`. SQL Server runs native T-SQL after validating one read-only `SELECT` and injecting a server-side row cap. See [SQL-SUPPORT.md](SQL-SUPPORT.md) for compatibility details. The plugin does not claim full cross-database SQL compatibility.
 
 ## Security and limitations
 
-The MongoDB driver runs in Obsidian's desktop renderer. Electron `safeStorage` is a main-process API, and ordinary plugins cannot use it directly. Saved database passwords are encrypted with AES-GCM using a key derived from a master password with PBKDF2; only ciphertext is written to plugin settings. The key stays in memory only while the vault is unlocked. If the master password is lost, saved passwords cannot be recovered. Credentials supplied in a MongoDB URI are removed from the URI before saving, and passwords are stored through the encrypted credential vault. Prefer read-only MongoDB users and TLS. This prototype does not yet implement cancellation, reusable connection pooling, sortable/exportable result tables, or aggregation SQL.
+The MongoDB driver runs in Obsidian's desktop renderer. Electron `safeStorage` is a main-process API, and ordinary plugins cannot use it directly. Saved database passwords are encrypted with AES-GCM using a key derived from a master password with PBKDF2; only ciphertext is written to plugin settings. The key stays in memory only while the vault is unlocked. If the master password is lost, saved passwords cannot be recovered. Credentials supplied in a MongoDB URI are removed from the URI before saving, and passwords are stored through the encrypted credential vault. Prefer read-only MongoDB users and TLS. This prototype does not yet implement cancellation, reusable connection pooling, or aggregation SQL.
 
 Only desktop Obsidian is targeted. Do not use this plugin with untrusted vault content or high-privilege database accounts.

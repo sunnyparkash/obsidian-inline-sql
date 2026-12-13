@@ -4,7 +4,6 @@ coverage/
 /main.js
 /main.js.map
 
-.github/*
 .env
 .env.*
 !.env.example
@@ -21,12 +20,9 @@ secrets.json
 *.log
 .DS_Store
 Thumbs.db
-/.github/prompts/*.md
-!/.github/prompts/
-!/.github/prompts/release.prompt.md
-!/.github/prompts/deploy.prompt.md
+
+.github/*
+!/.github/prompts/*.md
 !/.github/workflows/
-!/.github/workflows/*.yml
+
 /tests/vault/*
-!/tests/vault/*.md
-tests/vault/Inline SQL Sample.md

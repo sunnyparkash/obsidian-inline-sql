@@ -1,4 +1,5 @@
 import { Parser } from 'node-sql-parser';
+import type { StoredResult } from '../stored-result-cache';
 
 export class SqlCompileError extends Error {}
 const parser = new Parser();
@@ -22,6 +23,17 @@ function nameOf(value: unknown): string {
   return name == null ? '' : String(name);
 }
 
+function sourceName(source: AstNode): { name: string; isStored: boolean } {
+  if (source.type === 'var' && source.prefix === '@') {
+    return { name: String(source.name ?? ''), isStored: true };
+  }
+  return { name: nameOf(source.table), isStored: false };
+}
+
+function storedDocuments(result: StoredResult): AstNode[] {
+  return result.rows.map((row) => Object.fromEntries(result.columns.map((column, index) => [column, row[index]])));
+}
+
 function nodeType(value: unknown): string {
   return isAstNode(value) && typeof value.type === 'string' ? value.type : '';
 }
@@ -42,25 +54,59 @@ function fieldName(value: unknown, aliases: FieldAliases = {}): string {
   return resolvedTable ? `${resolvedTable}.${column}` : column;
 }
 
-function literal(value: unknown, aliases: FieldAliases): unknown {
+function storedColumnReference(value: unknown): { name: string; column: string; first: boolean } | undefined {
+  if (!isAstNode(value) || value.type !== 'var' || value.prefix !== '@') return undefined;
+  const members = Array.isArray(value.members) ? value.members.map(String) : [];
+  const first = members[0] === 'first';
+  const column = first ? members[1] : members[0];
+  if (!column) return undefined;
+  return { name: String(value.name ?? ''), column, first };
+}
+
+function storedColumnValues(reference: { name: string; column: string }, storedResults: ReadonlyMap<string, StoredResult>): unknown[] {
+  const result = storedResults.get(reference.name);
+  if (!result) throw new SqlCompileError(`Stored result "@${reference.name}" is unavailable.`);
+  const columnIndex = result.columns.indexOf(reference.column);
+  if (columnIndex < 0) throw new SqlCompileError(`Stored result "@${reference.name}" has no column named "${reference.column}".`);
+  return result.rows.map((row) => row[columnIndex]);
+}
+
+function literal(value: unknown, aliases: FieldAliases, storedResults: ReadonlyMap<string, StoredResult>): unknown {
   const expr = requireAstNode(value, 'Unsupported value expression.');
   if (['number', 'string', 'single_quote_string', 'bool', 'null'].includes(nodeType(expr))) return expr.value;
   if (expr.type === 'column_ref') return `$${fieldName(expr, aliases)}`;
+  const storedReference = storedColumnReference(expr);
+  if (storedReference) {
+    const values = storedColumnValues(storedReference, storedResults);
+    return storedReference.first ? values[0] ?? null : values[0] ?? null;
+  }
   throw new SqlCompileError(`Unsupported value expression: ${nodeType(expr) || 'unknown'}.`);
 }
 
-function compileWhere(value: unknown, aliases: FieldAliases): AstNode {
+function compileWhere(value: unknown, aliases: FieldAliases, storedResults: ReadonlyMap<string, StoredResult>): AstNode {
   const node = requireAstNode(value, 'Unsupported WHERE expression.');
   if (node.type === 'binary_expr') {
     const op = String(node.operator ?? '').toUpperCase();
     const left = node.left;
     const right = node.right;
     if (op === 'AND' || op === 'OR') {
-      return { [op === 'AND' ? '$and' : '$or']: [compileWhere(left, aliases), compileWhere(right, aliases)] };
+      return { [op === 'AND' ? '$and' : '$or']: [compileWhere(left, aliases, storedResults), compileWhere(right, aliases, storedResults)] };
+    }
+    if ((op === 'IN' || op === 'NOT IN') && isAstNode(left) && left.type === 'column_ref') {
+      const options = requireAstNode(right, 'IN requires a list of supported values.');
+      const expressions = options.type === 'expr_list' && Array.isArray(options.value) ? options.value : [];
+      if (!expressions.length) throw new SqlCompileError('IN requires a non-empty list of supported values.');
+      const values = expressions.flatMap((expression) => {
+        const reference = storedColumnReference(expression);
+        return reference && !reference.first
+          ? storedColumnValues(reference, storedResults)
+          : [literal(expression, aliases, storedResults)];
+      });
+      return { [fieldName(left, aliases)]: { [op === 'IN' ? '$in' : '$nin']: values } };
     }
     if (isAstNode(left) && left.type === 'column_ref' && !(isAstNode(right) && right.type === 'binary_expr')) {
       const field = fieldName(left, aliases);
-      const value = literal(right, aliases);
+      const value = literal(right, aliases, storedResults);
       const operators: Record<string, string> = { '=': '$eq', '!=': '$ne', '<>': '$ne', '>': '$gt', '>=': '$gte', '<': '$lt', '<=': '$lte' };
       if (operators[op]) return { [field]: { [operators[op]]: value } };
       if (op === 'LIKE' || op === 'NOT LIKE') {
@@ -71,7 +117,7 @@ function compileWhere(value: unknown, aliases: FieldAliases): AstNode {
     }
   }
   if (node.type === 'unary_expr' && String(node.operator ?? '').toUpperCase() === 'NOT') {
-    return { $nor: [compileWhere(node.expr, aliases)] };
+    return { $nor: [compileWhere(node.expr, aliases, storedResults)] };
   }
   throw new SqlCompileError(`Unsupported WHERE expression: ${nodeType(node) || 'unknown'} ${String(node.operator ?? '')}.`);
 }
@@ -83,7 +129,13 @@ function addSourceAliases(map: FieldAliases, source: AstNode, prefix: string): v
   if (alias) map[alias.toLowerCase()] = prefix;
 }
 
-function compileJoin(joinedSource: AstNode, baseSource: AstNode, aliases: FieldAliases, pipeline: AstNode[]): void {
+function compileJoin(
+  joinedSource: AstNode,
+  baseSource: AstNode,
+  aliases: FieldAliases,
+  pipeline: AstNode[],
+  storedResults: ReadonlyMap<string, StoredResult>
+): void {
   const joinType = String(joinedSource.join ?? '').toUpperCase().trim();
   if (joinType !== 'JOIN' && joinType !== 'INNER JOIN') {
     throw new SqlCompileError('Only INNER JOIN on a single equality is supported for MongoDB queries.');
@@ -106,12 +158,27 @@ function compileJoin(joinedSource: AstNode, baseSource: AstNode, aliases: FieldA
   else if (baseNames.has(rightTable) && foreignNames.has(leftTable)) { localExpr = right; foreignExpr = left; }
   else throw new SqlCompileError('Qualify both JOIN fields with their table names or aliases. The JOIN must connect the two collections in FROM.');
 
-  const foreignCollection = nameOf(joinedSource.table);
-  if (!foreignCollection) throw new SqlCompileError('JOIN source must be a collection name; subqueries are not supported.');
+  const foreign = sourceName(joinedSource);
+  if (!foreign.name) throw new SqlCompileError('JOIN source must be a collection name; subqueries are not supported.');
   const joinAlias = '__sql_join';
   addSourceAliases(aliases, baseSource, '');
   addSourceAliases(aliases, joinedSource, joinAlias);
-  pipeline.push({ $lookup: { from: foreignCollection, localField: columnName(localExpr), foreignField: columnName(foreignExpr), as: joinAlias } });
+  if (foreign.isStored) {
+    const result = storedResults.get(foreign.name);
+    if (!result) throw new SqlCompileError(`Stored result "@${foreign.name}" is unavailable.`);
+    pipeline.push({
+      $lookup: {
+        let: { __sql_local_value: `$${columnName(localExpr)}` },
+        pipeline: [
+          { $documents: storedDocuments(result) },
+          { $match: { $expr: { $eq: [`$${columnName(foreignExpr)}`, '$$__sql_local_value'] } } }
+        ],
+        as: joinAlias
+      }
+    });
+  } else {
+    pipeline.push({ $lookup: { from: foreign.name, localField: columnName(localExpr), foreignField: columnName(foreignExpr), as: joinAlias } });
+  }
   pipeline.push({ $unwind: `$${joinAlias}` });
 }
 
@@ -128,7 +195,11 @@ function isStarExpression(value: unknown): boolean {
   return value.column.value === '*' || (isAstNode(value.column.expr) && value.column.expr.value === '*');
 }
 
-export function compileMongoSql(sql: string, maxRows = 1000): { collection: string; pipeline: AstNode[] } {
+export function compileMongoSql(
+  sql: string,
+  maxRows = 1000,
+  storedResults: ReadonlyMap<string, StoredResult> = new Map()
+): { collection: string; pipeline: AstNode[]; initialDocuments?: AstNode[]; columns: string[] } {
   let parsed: unknown;
   try {
     parsed = parser.astify(sql, { database: 'MySQL' });
@@ -147,14 +218,15 @@ export function compileMongoSql(sql: string, maxRows = 1000): { collection: stri
   }
 
   const baseSource = requireAstNode(ast.from[0], 'FROM must identify a collection name; subqueries are not supported.');
-  const collection = nameOf(baseSource.table);
+  const base = sourceName(baseSource);
+  const collection = base.name;
   if (!collection) throw new SqlCompileError('FROM must identify a collection name; subqueries are not supported.');
   const pipeline: AstNode[] = [];
   const aliases: FieldAliases = {};
-  if (ast.from.length === 2) compileJoin(requireAstNode(ast.from[1], 'JOIN source must be a collection name.'), baseSource, aliases, pipeline);
+  if (ast.from.length === 2) compileJoin(requireAstNode(ast.from[1], 'JOIN source must be a collection name.'), baseSource, aliases, pipeline, storedResults);
   else addSourceAliases(aliases, baseSource, '');
 
-  if (ast.where) pipeline.push({ $match: compileWhere(ast.where, aliases) });
+  if (ast.where) pipeline.push({ $match: compileWhere(ast.where, aliases, storedResults) });
   if (Array.isArray(ast.orderby) && ast.orderby.length) {
     const sort: AstNode = {};
     for (const value of ast.orderby) {
@@ -201,5 +273,19 @@ export function compileMongoSql(sql: string, maxRows = 1000): { collection: stri
     }
     pipeline.push({ $project: project });
   }
-  return { collection, pipeline };
+  const resultColumns = isStar
+    ? []
+    : columns.map((value) => {
+      const item = requireAstNode(value, 'Unsupported SELECT projection.');
+      const expr = requireAstNode(item.expr, 'Only field references are supported in SELECT projections.');
+      return nameOf(item.as) || (expr.type === 'column_ref'
+        ? nameOf(expr.table) ? `${nameOf(expr.table)}_${columnName(expr)}` : columnName(expr)
+        : '');
+    });
+  if (base.isStored) {
+    const result = storedResults.get(base.name);
+    if (!result) throw new SqlCompileError(`Stored result "@${base.name}" is unavailable.`);
+    return { collection, pipeline, initialDocuments: storedDocuments(result), columns: resultColumns };
+  }
+  return { collection, pipeline, columns: resultColumns };
 }

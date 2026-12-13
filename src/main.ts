@@ -1,4 +1,4 @@
-import { App, MarkdownPostProcessorContext, Modal, Notice, normalizePath, Plugin, PluginSettingTab, Setting } from 'obsidian';
+import { App, MarkdownPostProcessorContext, MarkdownView, Menu, Modal, Notice, normalizePath, Plugin, PluginSettingTab, setIcon, Setting } from 'obsidian';
 import type { SettingDefinition, SettingDefinitionItem } from 'obsidian';
 import mssql from 'mssql';
 import { compileMongoSql } from './compiler/mongodb-compiler';
@@ -6,15 +6,24 @@ import { prepareMssqlQuery } from './compiler/mssql-query';
 import { CredentialVault } from './connections/credential-vault';
 import { createMongoClient } from './connections/mongodb-client';
 import { attachMongoDiagnostics } from './connections/mongodb-diagnostics';
+import { DEFAULT_ENVIRONMENT, DEFAULT_ENVIRONMENT_COLOR, findConnectionByGroupEnvironment, findConnectionByName, getConnectionDisplayName, getGroupEnvironments, isValidEnvironmentColor, parseGroupedConnectionName } from './connections/grouping';
 import { resolveMongoUriCredentials, validateMongoConnectionUri, type MongoUriCredentials } from './connections/mongodb-uri';
 import { redactDebugText, summarizeConnectionForDebug, summarizeMongoConnectionForDebug, summarizeResultForDebug } from './debug-logging';
+import { formatResultForCopy, getResultCellText, getResultColumns, sortResultRows, toCsv, toCsvRow, type CopyResultFormat, type ResultSort } from './results';
+import { parseSqlStoreOptions } from './sql-store-options';
+import { updateSqlBlockSource } from './sql-block-source';
+import { mergeSqlBlockOptions, parseSqlBlockOptions } from './sql-block-options';
+import { StoredResultCache } from './stored-result-cache';
+import { findMissingStoredResults, scanStoredResultReferences } from './stored-result-references';
+import { rewriteMssqlStoredResults } from './stored-result-rewriter';
 import { DEFAULT_SETTINGS, DatabaseConnection, PluginSettings } from './types';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-type ConnectionPrefill = { name: string; database?: string };
+type ConnectionPrefill = { name: string; database?: string; group?: string; environment?: string };
+type ConnectionIdentity = Pick<DatabaseConnection, 'name' | 'group' | 'environment' | 'environmentColor'>;
 type DebugQueryContext = {
   connection: Record<string, unknown>;
   query: string;
@@ -24,9 +33,69 @@ type DebugQueryContext = {
 };
 type DebugEventLogger = (event: Record<string, unknown>, secrets?: readonly string[]) => Promise<void>;
 
+function addConnectionIdentitySettings(
+  contentEl: HTMLElement,
+  initial: ConnectionIdentity
+): () => ConnectionIdentity {
+  let nameInput: HTMLInputElement | undefined;
+  let groupInput: HTMLInputElement | undefined;
+  let environmentInput: HTMLInputElement | undefined;
+  let colorInput: HTMLInputElement | undefined;
+  let standaloneName = initial.name;
+
+  new Setting(contentEl).setName('Connection name').addText((text) => {
+    nameInput = text.inputEl;
+    text.setPlaceholder('reporting').setValue(initial.name);
+  });
+  new Setting(contentEl).setName('Group (optional)').setDesc('Leave blank for a standalone connection.')
+    .addText((text) => { groupInput = text.inputEl; text.setValue(initial.group ?? ''); });
+  new Setting(contentEl).setName('Environment').setDesc('Used with a group; defaults to "default".')
+    .addText((text) => { environmentInput = text.inputEl; text.setValue(initial.environment ?? DEFAULT_ENVIRONMENT); });
+  new Setting(contentEl).setName('Environment color').setDesc('Color shown for this environment in SQL blocks.')
+    .addText((text) => {
+      colorInput = text.inputEl;
+      colorInput.type = 'color';
+      text.setValue(isValidEnvironmentColor(initial.environmentColor ?? '') ? initial.environmentColor! : DEFAULT_ENVIRONMENT_COLOR);
+    });
+
+  const updateName = () => {
+    if (!nameInput || !groupInput || !environmentInput) return;
+    const group = groupInput.value.trim();
+    const environment = environmentInput.value.trim() || DEFAULT_ENVIRONMENT;
+    nameInput.disabled = !!group;
+    nameInput.value = group ? `${group}:${environment}` : standaloneName;
+  };
+  const nameInputElement = nameInput;
+  nameInputElement?.addEventListener('input', () => {
+    if (nameInputElement && !nameInputElement.disabled) standaloneName = nameInputElement.value.trim();
+  });
+  groupInput?.addEventListener('input', updateName);
+  environmentInput?.addEventListener('input', updateName);
+  updateName();
+
+  return () => {
+    if (!nameInput || !groupInput || !environmentInput || !colorInput) {
+      throw new Error('Connection identity fields could not be initialized.');
+    }
+    const group = groupInput.value.trim();
+    const environment = environmentInput.value.trim() || DEFAULT_ENVIRONMENT;
+    return {
+      name: group ? `${group}:${environment}` : standaloneName.trim(),
+      group: group || undefined,
+      environment: group ? environment : undefined,
+      environmentColor: group && isValidEnvironmentColor(colorInput.value) ? colorInput.value : undefined
+    };
+  };
+}
+
+function getConnectionGroupLabel(connection: DatabaseConnection): string | undefined {
+  return connection.group ? `${connection.group} · ${connection.environment || DEFAULT_ENVIRONMENT}` : undefined;
+}
+
 export default class SqlRunnerPlugin extends Plugin {
   settings: PluginSettings = DEFAULT_SETTINGS;
   private secrets = new Map<string, string>();
+  private storedResults = new StoredResultCache();
   private credentialVault = new CredentialVault();
   private debugLogWriteQueue: Promise<void> = Promise.resolve();
 
@@ -82,22 +151,48 @@ export default class SqlRunnerPlugin extends Plugin {
     if (migratedCredentials) await this.saveSettings();
     this.addSettingTab(new ConnectionSettingsTab(this.app, this));
     this.registerMarkdownCodeBlockProcessor('sql', (source, el, ctx) => this.renderSqlBlock(source, el, ctx));
+    this.registerEvent(this.app.workspace.on('layout-change', () => {
+      const openPaths = new Set(this.app.workspace.getLeavesOfType('markdown')
+        .map((leaf) => leaf.view instanceof MarkdownView ? leaf.view.file?.path : undefined)
+        .filter((path): path is string => !!path));
+      for (const notePath of this.storedResults.notePaths()) {
+        if (!openPaths.has(notePath)) this.storedResults.clearNote(notePath);
+      }
+    }));
+    this.registerEvent(this.app.vault.on('delete', (file) => this.storedResults.clearNote(file.path)));
+    this.registerEvent(this.app.vault.on('rename', (_file, oldPath) => this.storedResults.clearNote(oldPath)));
     this.addCommand({ id: 'clear-session-credentials', name: 'Lock password vault and clear session credentials', callback: () => { this.lockCredentialVault(); new Notice('Password vault locked.'); } });
   }
+  onunload() { this.storedResults.clear(); }
   async saveSettings() { await this.saveData(this.settings); }
+  private ensureUniqueConnectionName(connection: DatabaseConnection, exceptId?: string) {
+    const name = getConnectionDisplayName(connection);
+    if (this.settings.connections.some((item) => item.id !== exceptId && getConnectionDisplayName(item) === name)) {
+      throw new Error(`A connection named "${name}" already exists.`);
+    }
+  }
   async addConnection(connection: DatabaseConnection, password: string) {
+    this.ensureUniqueConnectionName(connection);
     await this.saveSecret(connection.id, password);
     this.settings.connections.push(connection);
     await this.saveSettings();
   }
-  private openAddConnectionForm(name: string, database?: string) {
-    const prefill = { name, database };
+  async updateConnection(connection: DatabaseConnection, password: string) {
+    this.ensureUniqueConnectionName(connection, connection.id);
+    const index = this.settings.connections.findIndex((item) => item.id === connection.id);
+    if (index < 0) throw new Error('The connection being edited no longer exists.');
+    await this.saveSecret(connection.id, password);
+    this.settings.connections[index] = connection;
+    await this.saveSettings();
+  }
+  private openAddConnectionForm(name: string, database?: string, group?: string, environment?: string) {
+    const prefill: ConnectionPrefill = { name, database, group, environment };
     const onSubmit = (connection: DatabaseConnection, password: string) => this.addConnection(connection, password);
     const logEvent: DebugEventLogger = (event, secrets) => this.logDebugEvent(event, secrets);
     new ConnectionTypeModal(this.app, (type) => {
       if (type === 'mssql') new SqlServerConnectionModal(this.app, onSubmit, logEvent, undefined, '', prefill).open();
       else new AddConnectionModal(this.app, onSubmit, logEvent, (entry) => this.appendDebugLog(entry), () => this.settings.debug === true, undefined, '', prefill).open();
-    }, name, database).open();
+    }, prefill).open();
   }
   get hasCredentialVault() { return !!this.settings.credentialVault; }
   get isCredentialVaultUnlocked() { return this.credentialVault.unlocked; }
@@ -137,6 +232,12 @@ export default class SqlRunnerPlugin extends Plugin {
     return this.secrets.get(id) ?? '';
   }
 
+  needsCredentialVaultUnlock(id: string): boolean {
+    return !!this.settings.credentialVault &&
+      !this.credentialVault.unlocked &&
+      (!!this.settings.encryptedCredentials?.[id] || this.secrets.has(id));
+  }
+
   async saveSecret(id: string, password: string) {
     if (!password) {
       delete this.settings.encryptedCredentials?.[id];
@@ -160,32 +261,234 @@ export default class SqlRunnerPlugin extends Plugin {
   }
 
   private renderSqlBlock(sql: string, el: HTMLElement, ctx: MarkdownPostProcessorContext) {
-    const info = ctx.getSectionInfo(el)?.text ?? '';
+    const blockSection = ctx.getSectionInfo(el);
+    const info = blockSection?.text ?? '';
     const fence = info.match(/^```sql\s*(.*)$/m)?.[1] ?? '';
-    const attrs: Record<string, string> = {};
-    for (const match of fence.matchAll(/([\w-]+)=([\w.-]+)/g)) attrs[match[1]] = match[2];
-    const allowed = new Set(['connection', 'db', 'id', 'result', 'timeout', 'maxRows']);
-    const unknown = Object.keys(attrs).filter((key) => !allowed.has(key));
-    const pre = el.createEl('pre', { cls: 'sql-runner-source' }); pre.createEl('code', { text: sql });
+    const blockAttrs = parseSqlBlockOptions(fence);
+    const storeOptions = parseSqlStoreOptions(fence);
+    if (storeOptions.invalidStoreName !== undefined) {
+      new Notice('Invalid SQL result store name. Use store= followed by a letter or underscore, then letters, numbers, or underscores.');
+    }
+    const frontmatter = this.app.metadataCache.getCache(ctx.sourcePath)?.frontmatter;
+    const attrs = mergeSqlBlockOptions(blockAttrs, frontmatter);
+    const allowed = new Set(['connection', 'group', 'env', 'db', 'id', 'result', 'timeout', 'maxRows', 'store', 'refresh']);
+    const unknown = Object.keys(blockAttrs).filter((key) => !allowed.has(key));
+    let currentSql = sql;
+    const initialDirectName = attrs.connection ?? this.settings.defaultConnection;
+    const initialDirectConnection = typeof initialDirectName === 'string'
+      ? findConnectionByName(this.settings.connections, initialDirectName.trim())
+      : undefined;
+    const inferredScope = initialDirectConnection?.group
+      ? { group: initialDirectConnection.group, environment: initialDirectConnection.environment || DEFAULT_ENVIRONMENT }
+      : typeof initialDirectName === 'string'
+        ? parseGroupedConnectionName(this.settings.connections, initialDirectName.trim())
+        : undefined;
+    const hasBlockConnection = !!blockAttrs.connection?.trim();
+    const hasBlockGroup = !!blockAttrs.group?.trim();
+    const useDirectConnection = hasBlockConnection || (!!attrs.connection?.trim() && !hasBlockGroup);
+    const hasGroupAttribute = !useDirectConnection && !!attrs.group?.trim();
+    let activeGroup = useDirectConnection
+      ? inferredScope?.group
+      : attrs.group?.trim() || inferredScope?.group;
+    let activeEnvironment = hasBlockConnection
+      ? inferredScope?.environment || DEFAULT_ENVIRONMENT
+      : attrs.env?.trim() || (useDirectConnection
+        ? inferredScope?.environment || DEFAULT_ENVIRONMENT
+        : hasGroupAttribute ? DEFAULT_ENVIRONMENT : inferredScope?.environment || DEFAULT_ENVIRONMENT);
+    const groupHeader = activeGroup ? el.createDiv({ cls: 'sql-runner-group-header' }) : undefined;
+    const sourceBlock = el.createDiv({ cls: 'sql-runner-source-container' });
+    const editorInput = sourceBlock.createEl('textarea', {
+      cls: 'sql-runner-source',
+      attr: { 'aria-label': 'SQL query', spellcheck: 'false' }
+    });
+    editorInput.value = currentSql;
+
     const bar = el.createDiv({ cls: 'sql-runner-controls' });
-    const status = bar.createSpan({ cls: 'sql-runner-status', text: unknown.length ? `Unknown options: ${unknown.join(', ')}` : 'Not run' });
-    const run = bar.createEl('button', { text: 'Run query' });
+    const leftControls = bar.createDiv({ cls: 'sql-runner-controls-start' });
+    const rightControls = bar.createDiv({ cls: 'sql-runner-controls-end' });
+    const environmentSelect = activeGroup ? leftControls.createEl('select', { cls: 'sql-runner-environment-select', attr: { 'aria-label': 'Environment' } }) : undefined;
+    if (activeGroup && environmentSelect) {
+      const environments = getGroupEnvironments(this.settings.connections, activeGroup);
+      if (!environments.includes(activeEnvironment)) environments.unshift(activeEnvironment);
+      for (const environment of environments) environmentSelect.createEl('option', { value: environment, text: environment });
+      environmentSelect.value = activeEnvironment;
+    }
+    const run = rightControls.createEl('button', { cls: 'sql-runner-run', attr: { 'aria-label': 'Run query', title: 'Run query' } });
+    setIcon(run, 'play');
     const output = el.createDiv({ cls: 'sql-runner-result' });
+    const footer = el.createDiv({ cls: 'sql-runner-footer' });
+    const footerDetails = footer.createDiv({ cls: 'sql-runner-footer-details' });
+    const status = footerDetails.createSpan({ cls: 'sql-runner-status', text: unknown.length ? `Unknown options: ${unknown.join(', ')}` : 'Not run' });
+    const resultSummary = footerDetails.createSpan({ cls: 'sql-runner-result-summary' });
+    const storeSummary = footerDetails.createSpan({ cls: 'sql-runner-store-summary' });
+    const footerActions = footer.createDiv({ cls: 'sql-runner-footer-actions' });
+    const viewControl = footerActions.createDiv({ cls: 'sql-runner-footer-control' });
+    viewControl.createEl('span', { text: 'View' });
+    const viewSelect = viewControl.createEl('select', { cls: 'sql-runner-viewer', attr: { 'aria-label': 'Result view' } });
+    viewSelect.createEl('option', { value: 'table', text: 'TABLE' });
+    viewSelect.createEl('option', { value: 'json', text: 'JSON' });
+    viewControl.hidden = true;
+    const copyControls = footerActions.createDiv({ cls: 'sql-runner-copy-controls' });
+    const copyFormat = copyControls.createEl('select', { attr: { 'aria-label': 'Copy format' } });
+    for (const [value, label] of [
+      ['tsv', 'TSV'],
+      ['json', 'JSON'],
+      ['text', 'TEXT'],
+      ['markdown', 'TABLE (Markdown)']
+    ]) {
+      copyFormat.createEl('option', { value, text: label });
+    }
+    const withHeaderLabel = copyControls.createEl('label', { cls: 'sql-runner-copy-header' });
+    const withHeader = withHeaderLabel.createEl('input', { attr: { type: 'checkbox' } });
+    withHeader.checked = true;
+    withHeaderLabel.createSpan({ text: 'With Header' });
+    const copyResult = copyControls.createEl('button', { text: 'Copy' });
+    copyControls.hidden = true;
+    let currentRows: Record<string, unknown>[] | undefined;
+    let currentSort: ResultSort | undefined;
+    let saveTimer: number | undefined;
+    let saveQueue: Promise<void> = Promise.resolve();
+    let savedLineDelta = 0;
+    const updateEnvironmentDisplay = () => {
+      if (!activeGroup || !groupHeader) return;
+      groupHeader.setText(`${activeGroup} · ${activeEnvironment}`);
+      const connection = findConnectionByGroupEnvironment(this.settings.connections, activeGroup, activeEnvironment);
+      const color = connection?.environmentColor;
+      groupHeader.style.backgroundColor = isValidEnvironmentColor(color ?? '') ? color! : DEFAULT_ENVIRONMENT_COLOR;
+    };
+    const requestedConnectionName = () => {
+      if (attrs.connection && !activeGroup) return attrs.connection.trim();
+      if (activeGroup) return `${activeGroup}:${activeEnvironment}`;
+      return typeof initialDirectName === 'string' ? initialDirectName.trim() : undefined;
+    };
+    const renderCurrentResult = () => {
+      if (!currentRows) return;
+      const columns = getResultColumns(currentRows);
+      viewControl.hidden = false;
+      copyControls.hidden = false;
+      copyResult.disabled = columns.length === 0;
+      withHeader.disabled = columns.length === 0 || (copyFormat.value !== 'tsv' && copyFormat.value !== 'text');
+      renderResultView(output, currentRows, viewSelect.value === 'json' ? 'json' : 'table', currentSort, (nextSort) => {
+        currentSort = nextSort;
+        renderCurrentResult();
+      });
+    };
+    const persistSqlEdit = (): Promise<void> => {
+      const nextSql = editorInput.value;
+      if (nextSql === currentSql) return saveQueue;
+      saveQueue = saveQueue.then(async () => {
+        if (nextSql === currentSql) return;
+        status.setText('Saving SQL to note…');
+        const file = this.app.vault.getFileByPath(ctx.sourcePath);
+        if (!blockSection || !file) throw new Error('Could not locate the note source for this SQL block.');
+        const lineDelta = (nextSql.match(/\r\n|\r|\n/g) ?? []).length - (currentSql.match(/\r\n|\r|\n/g) ?? []).length;
+        await this.app.vault.process(file, (source) =>
+          updateSqlBlockSource(source, blockSection.lineStart, blockSection.lineEnd + savedLineDelta, currentSql, nextSql)
+        );
+        savedLineDelta += lineDelta;
+        currentSql = nextSql;
+        status.setText(editorInput.value === nextSql ? 'SQL saved automatically.' : 'Saving SQL…');
+      }).catch((error: unknown) => {
+        const message = error instanceof Error ? error.message : String(error);
+        status.setText(`Could not auto-save SQL: ${message}`);
+      });
+      return saveQueue;
+    };
+    const flushSqlSave = async (): Promise<boolean> => {
+      if (saveTimer !== undefined) {
+        window.clearTimeout(saveTimer);
+        saveTimer = undefined;
+      }
+      await persistSqlEdit();
+      return editorInput.value === currentSql;
+    };
+    editorInput.addEventListener('input', () => {
+      currentRows = undefined;
+      currentSort = undefined;
+      output.empty();
+      resultSummary.empty();
+      storeSummary.empty();
+      viewControl.hidden = true;
+      copyControls.hidden = true;
+      status.setText('Unsaved SQL changes…');
+      if (saveTimer !== undefined) window.clearTimeout(saveTimer);
+      saveTimer = window.setTimeout(() => {
+        saveTimer = undefined;
+        void persistSqlEdit();
+      }, 400);
+    });
+    editorInput.addEventListener('blur', () => { void flushSqlSave(); });
+    updateEnvironmentDisplay();
+    environmentSelect?.addEventListener('change', () => {
+      if (run.disabled) return;
+      activeEnvironment = environmentSelect.value;
+      updateEnvironmentDisplay();
+      currentRows = undefined;
+      output.empty();
+      resultSummary.empty();
+      storeSummary.empty();
+      viewControl.hidden = true;
+      copyControls.hidden = true;
+      status.setText(`Selected ${activeGroup}:${activeEnvironment}. Click Run query to load results.`);
+    });
+    viewSelect.addEventListener('change', renderCurrentResult);
+    copyFormat.addEventListener('change', () => {
+      withHeader.disabled = !currentRows || getResultColumns(currentRows).length === 0 ||
+        (copyFormat.value !== 'tsv' && copyFormat.value !== 'text');
+    });
+    copyResult.addEventListener('click', () => {
+      if (!currentRows) return;
+      const columns = getResultColumns(currentRows);
+      const format = copyFormat.value;
+      if (format !== 'tsv' && format !== 'json' && format !== 'text' && format !== 'markdown') return;
+      const rows = sortResultRows(currentRows, currentSort);
+      void copyResultText(formatResultForCopy(rows, columns, format, withHeader.checked), 'Result');
+    });
     run.addEventListener('click', () => { void executeQuery(); });
     const executeQuery = async () => {
+      run.disabled = true;
+      editorInput.disabled = true;
+      if (environmentSelect) environmentSelect.disabled = true;
+      let sqlWasSaved = await flushSqlSave();
+      if (!sqlWasSaved) sqlWasSaved = await flushSqlSave();
+      if (!sqlWasSaved) {
+        const saveMessage = status.textContent || 'The SQL changes could not be saved.';
+        status.setText('Query not run because the SQL changes were not saved.');
+        output.empty();
+        output.createEl('div', { cls: 'sql-runner-error', text: saveMessage });
+        run.disabled = false;
+        editorInput.disabled = false;
+        if (environmentSelect) environmentSelect.disabled = false;
+        return;
+      }
+      const queryToRun = editorInput.value;
+      const references = scanStoredResultReferences(queryToRun);
+      const storedResults = new Map<string, { columns: string[]; rows: unknown[][] }>();
+      for (const reference of references) {
+        const result = this.storedResults.get(ctx.sourcePath, reference.name);
+        if (result) storedResults.set(reference.name, result);
+      }
       let databaseName: string | undefined;
       let dispatchedSql: string | undefined;
       let debugQueryContext: DebugQueryContext | undefined;
-      output.empty(); status.setText('Running…'); run.disabled = true;
+      output.empty(); currentRows = undefined; resultSummary.empty(); storeSummary.empty(); viewControl.hidden = true; copyControls.hidden = true; status.setText('Running…');
       try {
-        const name = attrs.connection ?? this.app.metadataCache.getCache(ctx.sourcePath)?.frontmatter?.sqlConnection ?? this.settings.defaultConnection;
-        if (typeof name !== 'string' || !name.trim()) throw new Error('Choose a connection using the connection= option or sqlConnection frontmatter.');
-        const connectionName = name.trim();
-        const matchingConnections = this.settings.connections.filter((item) => item.name === connectionName);
-        const connection = matchingConnections.find((item) => item.enabled);
+        const missingResults = findMissingStoredResults(references, (name) => storedResults.has(name));
+        if (missingResults.length) {
+          throw new Error(`Stored result ${missingResults.map((name) => `@${name}`).join(', ')} is unavailable. Run the block that defines it first.`);
+        }
+        const connectionName = requestedConnectionName();
+        if (!connectionName)         throw new Error('Choose a connection using connection= or group=, or set sqlConnection/sqlGroup in the note frontmatter.');
+        const matchingConnections = activeGroup
+          ? this.settings.connections.filter((item) => item.group === activeGroup && (item.environment || DEFAULT_ENVIRONMENT) === activeEnvironment)
+          : this.settings.connections.filter((item) => item.name === connectionName);
+        const matchingConnection = activeGroup
+          ? findConnectionByGroupEnvironment(this.settings.connections, activeGroup, activeEnvironment)
+          : findConnectionByName(this.settings.connections, connectionName);
+        const connection = matchingConnection?.enabled ? matchingConnection : undefined;
         if (!connection && matchingConnections.length) throw new Error(`Connection "${connectionName}" is disabled. Enable it in plugin settings.`);
         if (!connection) {
-          this.openAddConnectionForm(connectionName, attrs.db);
+          this.openAddConnectionForm(connectionName, attrs.db, activeGroup, activeEnvironment);
           status.setText(`Connection "${connectionName}" is not configured. Add it, then run this query again.`);
           return;
         }
@@ -195,15 +498,21 @@ export default class SqlRunnerPlugin extends Plugin {
           ? Math.min(Math.floor(requestedMaxRows), 5000)
           : Math.min(connection.maxRows || 500, 5000);
 
+        if (this.needsCredentialVaultUnlock(connection.id)) {
+          status.setText('Unlock the password vault to run this query.');
+          new PasswordVaultModal(this.app, this, false, () => { void executeQuery(); }).open();
+          return;
+        }
+
         if (connection.type === 'mssql') {
           databaseName = attrs.db || connection.database;
-          if (!databaseName) throw new Error('Specify the SQL Server database with db= in this block or set a default database for the connection.');
+          if (!databaseName) throw new Error('Specify the SQL Server database with db= or sqlDb in note frontmatter, or set a default database for the connection.');
           if (!connection.server) throw new Error('This SQL Server connection has no server configured. Edit the connection in plugin settings.');
-          dispatchedSql = prepareMssqlQuery(sql, maxRows);
+          dispatchedSql = prepareMssqlQuery(rewriteMssqlStoredResults(queryToRun, storedResults), maxRows);
           const credential = await this.getSecret(connection.id);
           debugQueryContext = {
             connection: summarizeConnectionForDebug(connection, databaseName),
-            query: dispatchedSql,
+            query: queryToRun,
             database: databaseName,
             secrets: [connection.username ?? '', credential]
           };
@@ -234,6 +543,7 @@ export default class SqlRunnerPlugin extends Plugin {
             await pool.connect();
             const result = await pool.request().query(dispatchedSql);
             const docs = result.recordset ?? [];
+            const resultColumns = result.recordset ? Object.keys(result.recordset.columns ?? {}) : [];
             await this.logDebugEvent({
               event: 'query-result',
               connection: debugQueryContext.connection,
@@ -242,14 +552,18 @@ export default class SqlRunnerPlugin extends Plugin {
               ...summarizeResultForDebug(docs)
             }, debugQueryContext.secrets);
             const durationMs = performance.now() - queryStarted;
-            status.setText(`Completed in ${Math.round(durationMs)} ms · ${docs.length} rows`);
-            renderTable(output, docs);
+            status.setText('Query completed.');
+            resultSummary.setText(`${docs.length} rows · ${Math.round(durationMs)} ms`);
+            currentRows = docs;
+            this.storeQueryResult(ctx.sourcePath, storeOptions.storeName, docs, resultColumns);
+            storeSummary.setText(storeOptions.storeName ? `Stored as @${storeOptions.storeName}` : '');
+            renderCurrentResult();
           } finally { await pool.close().catch(() => {}); }
           return;
         }
 
         if (!connection.uri) throw new Error('This MongoDB connection has no URI configured. Edit the connection in plugin settings.');
-        const compiled = compileMongoSql(sql, maxRows);
+        const compiled = compileMongoSql(queryToRun, maxRows, storedResults);
         const credential = await this.getSecret(connection.id);
         const mongoCredentials = resolveMongoUriCredentials(connection.uri, connection.username, credential);
         validateMongoConnectionUri(mongoCredentials.uri);
@@ -265,10 +579,10 @@ export default class SqlRunnerPlugin extends Plugin {
         const start = performance.now();
         try {
           databaseName = attrs.db || connection.database;
-          if (!databaseName) throw new Error('Specify a database with db= in this SQL block or set a default database for the connection.');
+          if (!databaseName) throw new Error('Specify a database with db= or sqlDb in note frontmatter, or set a default database for the connection.');
           debugQueryContext = {
             connection: summarizeConnectionForDebug(connection, databaseName),
-            query: sql,
+            query: queryToRun,
             database: databaseName,
             collection: compiled.collection,
             secrets: [connection.uri, mongoCredentials.username ?? '', mongoCredentials.password ?? '', credential]
@@ -281,7 +595,10 @@ export default class SqlRunnerPlugin extends Plugin {
             query: debugQueryContext.query
           }, debugQueryContext.secrets);
           const maxTimeMS = (Number(attrs.timeout) || connection.queryTimeout || 30) * 1000;
-          const docs = await client.db(databaseName).collection(compiled.collection).aggregate(compiled.pipeline, { maxTimeMS, allowDiskUse: false }).toArray();
+          const aggregateOptions = { maxTimeMS, allowDiskUse: false };
+          const docs = compiled.initialDocuments
+            ? await client.db(databaseName).aggregate([{ $documents: compiled.initialDocuments }, ...compiled.pipeline], aggregateOptions).toArray()
+            : await client.db(databaseName).collection(compiled.collection).aggregate(compiled.pipeline, aggregateOptions).toArray();
           await this.logDebugEvent({
             event: 'query-result',
             connection: debugQueryContext.connection,
@@ -291,8 +608,12 @@ export default class SqlRunnerPlugin extends Plugin {
             ...summarizeResultForDebug(docs)
           }, debugQueryContext.secrets);
           const durationMs = performance.now() - start;
-          status.setText(`Completed in ${Math.round(durationMs)} ms · ${docs.length} rows`);
-          renderTable(output, docs);
+          status.setText('Query completed.');
+          resultSummary.setText(`${docs.length} rows · ${Math.round(durationMs)} ms`);
+          currentRows = docs;
+          this.storeQueryResult(ctx.sourcePath, storeOptions.storeName, docs, compiled.columns);
+          storeSummary.setText(storeOptions.storeName ? `Stored as @${storeOptions.storeName}` : '');
+          renderCurrentResult();
         } catch (error) {
           if (diagnostics) await diagnostics.logFailure(error, debugQueryContext?.secrets ?? []);
           throw error;
@@ -311,19 +632,96 @@ export default class SqlRunnerPlugin extends Plugin {
         }
         status.setText('Query failed');
         output.createEl('div', { cls: 'sql-runner-error', text: message });
+        resultSummary.empty();
       }
-      finally { run.disabled = false; }
+      finally {
+        run.disabled = false;
+        editorInput.disabled = false;
+        if (environmentSelect) environmentSelect.disabled = false;
+      }
     };
+  }
+  private storeQueryResult(notePath: string, name: string | undefined, rows: Record<string, unknown>[], fallbackColumns: string[] = []): void {
+    if (!name) return;
+    const columns = rows.length ? getResultColumns(rows) : fallbackColumns;
+    this.storedResults.set(notePath, name, {
+      columns,
+      rows: rows.map((row) => columns.map((column) => row[column]))
+    });
   }
 }
 
-function renderTable(container: HTMLElement, rows: Record<string, unknown>[]) {
-  if (!rows.length) { container.createEl('p', { text: 'No rows returned.' }); return; }
-  const columns = [...new Set(rows.flatMap((row) => Object.keys(row)))];
+async function copyResultText(text: string, label: string): Promise<void> {
+  try {
+    if (!navigator.clipboard?.writeText) throw new Error('Clipboard access is unavailable.');
+    await navigator.clipboard.writeText(text);
+    new Notice(`${label} copied.`);
+  } catch (error) {
+    new Notice(`Could not copy ${label.toLowerCase()}: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
+function showCopyMenu(event: MouseEvent, actions: Array<{ title: string; text: string }>): void {
+  event.preventDefault();
+  const menu = new Menu();
+  for (const action of actions) {
+    menu.addItem((item) => item.setTitle(action.title).setIcon('copy').onClick(() => { void copyResultText(action.text, action.title); }));
+  }
+  menu.showAtMouseEvent(event);
+}
+
+function renderResultView(
+  container: HTMLElement,
+  rows: Record<string, unknown>[],
+  viewer: 'table' | 'json',
+  sort: ResultSort | undefined,
+  onSortChange: (sort: ResultSort | undefined) => void
+): void {
+  container.empty();
+  const columns = getResultColumns(rows);
+  const sortedRows = sortResultRows(rows, sort);
+  if (viewer === 'json') {
+    container.createEl('pre', { cls: 'sql-runner-json', text: JSON.stringify(sortedRows, null, 2) });
+    return;
+  }
+  if (!rows.length) {
+    container.createEl('p', { text: 'No rows returned.' });
+    return;
+  }
   const table = container.createEl('table', { cls: 'sql-runner-table' });
-  const head = table.createEl('thead').createEl('tr'); columns.forEach((name) => head.createEl('th', { text: name }));
+  const head = table.createEl('thead').createEl('tr');
+  for (const column of columns) {
+    const th = head.createEl('th');
+    const direction = sort?.column === column ? sort.direction : undefined;
+    const sortButton = th.createEl('button', { text: `${column}${direction === 'asc' ? ' ▲' : direction === 'desc' ? ' ▼' : ''}` });
+    sortButton.setAttribute('aria-sort', direction === 'asc' ? 'ascending' : direction === 'desc' ? 'descending' : 'none');
+    sortButton.addEventListener('click', () => {
+      const next = sort?.column !== column
+        ? { column, direction: 'asc' as const }
+        : sort.direction === 'asc'
+          ? { column, direction: 'desc' as const }
+          : undefined;
+      onSortChange(next);
+    });
+  }
   const body = table.createEl('tbody');
-  for (const row of rows) { const tr = body.createEl('tr'); for (const col of columns) { const value = row[col]; tr.createEl('td', { text: value == null ? '' : typeof value === 'object' ? JSON.stringify(value) : String(value) }); } }
+  for (const row of sortedRows) {
+    const tr = body.createEl('tr');
+    tr.addEventListener('contextmenu', (event) => {
+      showCopyMenu(event, [{ title: 'Copy row with header', text: toCsv([row], columns) }]);
+    });
+    for (const column of columns) {
+      const td = tr.createEl('td', { text: getResultCellText(row[column]) });
+      td.addEventListener('contextmenu', (event) => {
+        event.stopPropagation();
+        const value = row[column];
+        showCopyMenu(event, [
+          { title: 'Copy cell with header', text: `${toCsvRow([column])}\r\n${toCsvRow([value])}` },
+          { title: 'Copy cell without header', text: toCsvRow([value]) }
+        ]);
+      });
+    }
+  }
 }
 
 class ConnectionSettingsTab extends PluginSettingTab {
@@ -335,9 +733,14 @@ class ConnectionSettingsTab extends PluginSettingTab {
         ? 'Unlocked for this Obsidian session.'
         : 'Locked. Unlock it to use or edit saved passwords.';
     const connectionItems: SettingDefinition[] = this.plugin.settings.connections.map((connection) => ({
-      name: connection.name,
-      desc: connection.type === 'mssql' ? 'SQL Server connection.' : 'MongoDB connection.',
+      name: getConnectionDisplayName(connection),
+      desc: `${connection.type === 'mssql' ? 'SQL Server' : 'MongoDB'} connection.${getConnectionGroupLabel(connection) ? ` Group ${getConnectionGroupLabel(connection)}.` : ''}`,
       render: (setting) => {
+        if (connection.group) {
+          const color = isValidEnvironmentColor(connection.environmentColor ?? '') ? connection.environmentColor! : DEFAULT_ENVIRONMENT_COLOR;
+          const badge = setting.controlEl.createSpan({ cls: 'sql-runner-environment-badge', text: connection.environment || DEFAULT_ENVIRONMENT });
+          badge.style.backgroundColor = color;
+        }
         setting.addButton((button) => button.setButtonText('Edit').onClick(() => { void this.editConnection(connection); }));
         setting.addButton((button) => button.setButtonText('Delete').setDestructive().onClick(() => { void this.deleteConnection(connection); }));
       }
@@ -367,7 +770,7 @@ class ConnectionSettingsTab extends PluginSettingTab {
           },
           {
             name: 'Default connection',
-            desc: 'Used when a note has no sqlConnection frontmatter.',
+            desc: 'Used when a note has no sqlConnection or sqlGroup frontmatter.',
             control: { type: 'text', key: 'defaultConnection', defaultValue: '' }
           },
           {
@@ -434,14 +837,15 @@ class ConnectionSettingsTab extends PluginSettingTab {
     try {
       password = await this.plugin.getSecret(connection.id);
     } catch (error) {
+      if (this.plugin.needsCredentialVaultUnlock(connection.id)) {
+        new PasswordVaultModal(this.app, this.plugin, false, () => { void this.editConnection(connection); }).open();
+        return;
+      }
       new Notice(error instanceof Error ? error.message : String(error));
       return;
     }
     const onSubmit = async (updated: DatabaseConnection, savedPassword: string): Promise<void> => {
-      await this.plugin.saveSecret(updated.id, savedPassword);
-      const index = this.plugin.settings.connections.findIndex((item) => item.id === connection.id);
-      if (index >= 0) this.plugin.settings.connections[index] = updated;
-      await this.plugin.saveSettings();
+      await this.plugin.updateConnection(updated, savedPassword);
       this.update();
     };
     const logEvent: DebugEventLogger = (event, secrets) => this.plugin.logDebugEvent(event, secrets);
@@ -465,15 +869,18 @@ class ConnectionTypeModal extends Modal {
   constructor(
     app: App,
     private onSelect: (type: 'mongodb' | 'mssql') => void,
-    private connectionName: string,
-    private database?: string
+    private prefill: ConnectionPrefill
   ) { super(app); }
 
   onOpen() {
     this.titleEl.setText('Add database connection');
     const { contentEl } = this;
     contentEl.empty();
-    const details = [`Connection name: ${this.connectionName}`, ...(this.database ? [`Default database: ${this.database}`] : [])];
+    const details = [
+      `Connection name: ${this.prefill.name}`,
+      ...(this.prefill.group ? [`Group: ${this.prefill.group}`, `Environment: ${this.prefill.environment || DEFAULT_ENVIRONMENT}`] : []),
+      ...(this.prefill.database ? [`Default database: ${this.prefill.database}`] : [])
+    ];
     contentEl.createEl('p', { text: `${details.join(' · ')}. Choose the database type to continue.` });
     new Setting(contentEl).setName('MongoDB').setDesc('Add a MongoDB connection.').addButton((button) => {
       button.setButtonText('Continue').setCta().onClick(() => {
@@ -533,6 +940,10 @@ class PasswordVaultModal extends Modal {
 
 class SqlServerConnectionModal extends Modal {
   private name = '';
+  private group = '';
+  private environment = DEFAULT_ENVIRONMENT;
+  private environmentColor = DEFAULT_ENVIRONMENT_COLOR;
+  private getConnectionIdentity?: () => ConnectionIdentity;
   private server = '';
   private port = '1433';
   private database = '';
@@ -557,6 +968,9 @@ class SqlServerConnectionModal extends Modal {
     super(app);
     if (existing) {
       this.name = existing.name;
+      this.group = existing.group ?? '';
+      this.environment = existing.environment ?? DEFAULT_ENVIRONMENT;
+      this.environmentColor = existing.environmentColor ?? DEFAULT_ENVIRONMENT_COLOR;
       this.server = existing.server ?? '';
       this.port = String(existing.port ?? 1433);
       this.database = existing.database ?? '';
@@ -567,6 +981,8 @@ class SqlServerConnectionModal extends Modal {
       this.enabled = existing.enabled;
     } else if (prefill) {
       this.name = prefill.name;
+      this.group = prefill.group ?? '';
+      this.environment = prefill.environment ?? DEFAULT_ENVIRONMENT;
       this.database = prefill.database ?? '';
     }
   }
@@ -576,7 +992,12 @@ class SqlServerConnectionModal extends Modal {
     this.titleEl.setText(editing ? 'Edit SQL Server connection' : 'Add SQL Server connection');
     const { contentEl } = this;
     contentEl.empty();
-    new Setting(contentEl).setName('Connection name').addText((text) => text.setPlaceholder('reporting').setValue(this.name).onChange((value) => { this.name = value.trim(); }));
+    this.getConnectionIdentity = addConnectionIdentitySettings(contentEl, {
+      name: this.name,
+      group: this.group,
+      environment: this.environment,
+      environmentColor: this.environmentColor
+    });
     new Setting(contentEl).setName('Server').setDesc('Host name or IP address.').addText((text) => text.setPlaceholder('sql.example.com').setValue(this.server).onChange((value) => { this.server = value.trim(); this.invalidateTest(); }));
     new Setting(contentEl).setName('Port').addText((text) => text.setPlaceholder('1433').setValue(this.port).onChange((value) => { this.port = value.trim(); this.invalidateTest(); }));
     new Setting(contentEl).setName('Default database (optional)').setDesc('You can select a database per SQL block with db=directory.').addText((text) => text.setValue(this.database).onChange((value) => { this.database = value.trim(); this.invalidateTest(); }));
@@ -591,12 +1012,15 @@ class SqlServerConnectionModal extends Modal {
       button.setButtonText(editing ? 'Save changes' : 'Add connection').setCta().setDisabled(true);
       this.setSaveDisabled = (disabled) => button.setDisabled(disabled);
       const saveConnection = async () => {
+        const identity = this.getConnectionIdentity?.();
+        if (!identity?.name) { new Notice('Enter a connection name.'); return; }
+        this.name = identity.name;
         const port = Number(this.port);
         if (!this.name || !this.server || !this.username) { new Notice('Enter a connection name, server, and SQL login username.'); return; }
         if (!Number.isInteger(port) || port < 1 || port > 65535) { new Notice('Enter a valid TCP port from 1 to 65535.'); return; }
         if (!this.tested) { new Notice('Test the connection successfully before saving it.'); return; }
         const connection: DatabaseConnection = {
-          id: this.existing?.id ?? crypto.randomUUID(), type: 'mssql', name: this.name,
+          id: this.existing?.id ?? crypto.randomUUID(), type: 'mssql', ...identity,
           server: this.server, port, database: this.database || undefined, username: this.username || undefined,
           encrypt: this.encrypt, trustServerCertificate: this.trustServerCertificate,
           readOnly: true, maxRows: this.existing?.maxRows ?? 500, enabled: this.enabled
@@ -632,10 +1056,12 @@ class SqlServerConnectionModal extends Modal {
   }
 
   private async testConnection() {
-    if (!this.name || !this.server || !this.username) {
+    const identity = this.getConnectionIdentity?.();
+    if (!identity?.name || !this.server || !this.username) {
       this.testStatus?.setText('Enter a connection name, server, and SQL login username first.');
       return;
     }
+    this.name = identity.name;
     if (!Number.isInteger(Number(this.port)) || Number(this.port) < 1 || Number(this.port) > 65535) {
       this.testStatus?.setText('Enter a valid TCP port from 1 to 65535.');
       return;
@@ -647,6 +1073,8 @@ class SqlServerConnectionModal extends Modal {
     const pool = this.buildPool();
     const connection = {
       name: this.name,
+      group: identity.group,
+      environment: identity.environment,
       type: 'mssql',
       server: this.server,
       port: Number(this.port),
@@ -677,6 +1105,10 @@ class SqlServerConnectionModal extends Modal {
 
 class AddConnectionModal extends Modal {
   private name = '';
+  private group = '';
+  private environment = DEFAULT_ENVIRONMENT;
+  private environmentColor = DEFAULT_ENVIRONMENT_COLOR;
+  private getConnectionIdentity?: () => ConnectionIdentity;
   private uri = 'mongodb://localhost:27017';
   private database = '';
   private username = '';
@@ -701,6 +1133,9 @@ class AddConnectionModal extends Modal {
     super(app);
     if (existing) {
       this.name = existing.name;
+      this.group = existing.group ?? '';
+      this.environment = existing.environment ?? DEFAULT_ENVIRONMENT;
+      this.environmentColor = existing.environmentColor ?? DEFAULT_ENVIRONMENT_COLOR;
       this.uri = existing.uri ?? '';
       this.database = existing.database ?? '';
       this.username = existing.username ?? '';
@@ -709,6 +1144,8 @@ class AddConnectionModal extends Modal {
       this.enabled = existing.enabled;
     } else if (prefill) {
       this.name = prefill.name;
+      this.group = prefill.group ?? '';
+      this.environment = prefill.environment ?? DEFAULT_ENVIRONMENT;
       this.database = prefill.database ?? '';
     }
   }
@@ -718,7 +1155,12 @@ class AddConnectionModal extends Modal {
     this.titleEl.setText(editing ? 'Edit MongoDB connection' : 'Add MongoDB connection');
     const { contentEl } = this;
     contentEl.empty();
-    new Setting(contentEl).setName('Connection name').addText((text) => text.setPlaceholder('analytics').setValue(this.name).onChange((value) => { this.name = value.trim(); }));
+    this.getConnectionIdentity = addConnectionIdentitySettings(contentEl, {
+      name: this.name,
+      group: this.group,
+      environment: this.environment,
+      environmentColor: this.environmentColor
+    });
     new Setting(contentEl).setName('MongoDB URI').setDesc('Credentials in the URI are accepted and removed when saved. Separate username or password fields override their URI values.').addText((text) => text.setValue(this.uri).onChange((value) => { this.uri = value.trim(); this.invalidateTest(); }));
     new Setting(contentEl).setName('Default database (optional)').setDesc('You can choose a database separately in each SQL block with db=directory.').addText((text) => text.setPlaceholder('Set per query if blank').setValue(this.database).onChange((value) => { this.database = value.trim(); }));
     new Setting(contentEl).setName('Username').addText((text) => text.setPlaceholder('Optional').setValue(this.username).onChange((value) => { this.username = value; this.invalidateTest(); }));
@@ -731,7 +1173,9 @@ class AddConnectionModal extends Modal {
       button.setButtonText(editing ? 'Save changes' : 'Add connection').setCta().setDisabled(true);
       this.setAddDisabled = (disabled) => button.setDisabled(disabled);
       const saveConnection = async () => {
-        if (!this.name || !this.uri) { new Notice('Enter a connection name and MongoDB URI.'); return; }
+        const identity = this.getConnectionIdentity?.();
+        if (!identity?.name || !this.uri) { new Notice('Enter a connection name and MongoDB URI.'); return; }
+        this.name = identity.name;
         if (!this.tested) { new Notice('Test the connection successfully before adding it.'); return; }
         if (!/^mongodb(?:\+srv)?:\/\//i.test(this.uri)) { new Notice('The URI must start with mongodb:// or mongodb+srv://.'); return; }
         let mongoCredentials: MongoUriCredentials;
@@ -740,7 +1184,7 @@ class AddConnectionModal extends Modal {
           validateMongoConnectionUri(mongoCredentials.uri);
         }
         catch (error) { new Notice(error instanceof Error ? error.message : String(error)); return; }
-        const connection: DatabaseConnection = { id: this.existing?.id ?? crypto.randomUUID(), name: this.name, type: 'mongodb', uri: mongoCredentials.uri, database: this.database || undefined, username: mongoCredentials.username, tls: this.tls, readOnly: this.existing?.readOnly ?? true, maxRows: this.existing?.maxRows ?? 500, enabled: this.enabled };
+        const connection: DatabaseConnection = { id: this.existing?.id ?? crypto.randomUUID(), ...identity, type: 'mongodb', uri: mongoCredentials.uri, database: this.database || undefined, username: mongoCredentials.username, tls: this.tls, readOnly: this.existing?.readOnly ?? true, maxRows: this.existing?.maxRows ?? 500, enabled: this.enabled };
         button.setDisabled(true);
         try { await this.onSubmit(connection, mongoCredentials.password ?? ''); this.close(); new Notice(editing ? `Connection “${this.name}” updated.` : `Connection “${this.name}” added.`); }
         catch (error) { new Notice(`Could not save connection: ${error instanceof Error ? error.message : String(error)}`); button.setDisabled(!this.tested); }
@@ -757,6 +1201,12 @@ class AddConnectionModal extends Modal {
   }
 
   private async testConnection() {
+    const identity = this.getConnectionIdentity?.();
+    if (!identity?.name) {
+      this.testStatus?.setText('Enter a connection name.');
+      return;
+    }
+    this.name = identity.name;
     if (!/^mongodb(?:\+srv)?:\/\//i.test(this.uri)) {
       this.testStatus?.setText('Enter a valid MongoDB URI before testing.');
       return;

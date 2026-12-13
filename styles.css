@@ -1,7 +1,23 @@
-.sql-runner-source { white-space: pre-wrap; }
-.sql-runner-controls { display: flex; align-items: center; gap: .75rem; margin: .5rem 0; }
+.sql-runner-group-header { display: inline-flex; margin: .75rem 0 0; padding: .2rem .65rem; border-radius: .4rem .4rem 0 0; color: var(--text-on-accent); font-size: var(--font-smaller); font-weight: var(--font-semibold); }
+.sql-runner-source-container { margin-top: .25rem; }
+.sql-runner-source { box-sizing: border-box; display: block; width: 100%; min-height: 8rem; resize: vertical; cursor: text; border: 1px solid var(--background-modifier-border); border-radius: var(--radius-s); padding: .5rem; background: var(--code-background); color: var(--code-normal); font-family: var(--font-monospace); white-space: pre; }
+.sql-runner-source:focus { outline: 1px solid var(--background-modifier-border); }
+.sql-runner-controls { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: .5rem .75rem; margin: .5rem 0; }
+.sql-runner-controls-start, .sql-runner-controls-end { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem; }
+.sql-runner-controls-end { margin-left: auto; }
+.sql-runner-run { display: inline-flex; align-items: center; justify-content: center; min-width: 2rem; min-height: 2rem; padding: .35rem; }
+.sql-runner-run svg { width: 1rem; height: 1rem; }
+.sql-runner-environment-badge { border-radius: 999px; color: var(--text-on-accent); font-size: var(--font-smaller); padding: .15rem .5rem; }
 .sql-runner-status { color: var(--text-muted); font-size: var(--font-smaller); }
 .sql-runner-result { overflow-x: auto; }
+.sql-runner-footer { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: .5rem .75rem; margin-top: .5rem; color: var(--text-muted); font-size: var(--font-smaller); }
+.sql-runner-footer-details, .sql-runner-footer-actions, .sql-runner-footer-control, .sql-runner-copy-controls, .sql-runner-copy-header { display: flex; align-items: center; flex-wrap: wrap; gap: .4rem .65rem; }
+.sql-runner-footer-actions { margin-left: auto; }
+.sql-runner-copy-header { white-space: nowrap; }
+.sql-runner-copy-header input { margin: 0; }
+.sql-runner-result-summary { font-variant-numeric: tabular-nums; }
 .sql-runner-table { width: 100%; border-collapse: collapse; }
 .sql-runner-table th, .sql-runner-table td { border: 1px solid var(--background-modifier-border); padding: .35rem .55rem; text-align: left; }
+.sql-runner-table th button { background: transparent; border: 0; color: inherit; cursor: pointer; font: inherit; padding: 0; }
+.sql-runner-json { overflow-x: auto; white-space: pre; }
 .sql-runner-error { color: var(--text-error); white-space: pre-wrap; }
