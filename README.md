@@ -1,6 +1,6 @@
 # Inline SQL Runner
 
-An Obsidian Desktop plugin prototype for explicitly running SQL queries from Markdown. Requires Obsidian 1.16.1 or later. MongoDB queries compile to aggregation pipelines; SQL Server queries run through the native T-SQL adapter. SQL blocks are rendered with a Run button; running does not edit the note source.
+An Obsidian Desktop plugin prototype for explicitly running SQL queries from Markdown. Requires Obsidian 1.15.1 or later. MongoDB queries compile to aggregation pipelines; SQL Server queries run through the native T-SQL adapter. SQL blocks are rendered with a Run button; running does not edit the note source.
 
 ## Documentation
 
@@ -12,7 +12,9 @@ From a local checkout run `npm install`, then `npm run build`. Copy `main.js`, `
 
 ## Configure
 
-Open **Settings → Community plugins → Inline SQL Runner**, set a password-vault master password, then add either a MongoDB or SQL Server connection. SQL Server connections take a host, TCP port (default 1433), optional default database, SQL login username, and password. TLS encryption and certificate validation are enabled by default. Passwords are encrypted before being saved. Unlock the vault after Obsidian restarts to use saved passwords. A default database is optional; choose one per block with `db=`. Use read-only database accounts and test the connection before saving it.
+Open **Settings → Community plugins → Inline SQL Runner**, set a password-vault master password, then add either a MongoDB or SQL Server connection. MongoDB URIs may include `username:password@` credentials; percent-encode reserved characters. On save, credentials are extracted and the URI is stored without them. Values entered in the separate username or password fields override their corresponding URI values. SQL Server connections take a host, TCP port (default 1433), optional default database, SQL login username, and password. TLS encryption and certificate validation are enabled by default. Passwords are encrypted before being saved. Unlock the vault after Obsidian restarts to use saved passwords. A default database is optional; choose one per block with `db=`. Use read-only database accounts and test the connection before saving it.
+
+The **Debug** setting is off by default. When enabled, connection tests and query runs are recorded in the single `debug.log` file in the plugin folder. Logs include connection endpoints (never usernames or passwords), SQL text, result row counts and column names (not result values), and MongoDB handshake diagnostics. The file is capped at 256 KB; query text can contain sensitive literals, so enable debug only when needed and review the log before sharing it.
 
 Set note frontmatter:
 
@@ -40,6 +42,6 @@ MongoDB supports one-collection `SELECT`, field projection and `SELECT *`, a bas
 
 ## Security and limitations
 
-The MongoDB driver runs in Obsidian's desktop renderer. Electron `safeStorage` is a main-process API, and ordinary plugins cannot use it directly. Saved database passwords are encrypted with AES-GCM using a key derived from a master password with PBKDF2; only ciphertext is written to plugin settings. The key stays in memory only while the vault is unlocked. If the master password is lost, saved passwords cannot be recovered. URI credentials are rejected. Prefer read-only MongoDB users and TLS. This prototype does not yet implement cancellation, reusable connection pooling, sortable/exportable result tables, or aggregation SQL.
+The MongoDB driver runs in Obsidian's desktop renderer. Electron `safeStorage` is a main-process API, and ordinary plugins cannot use it directly. Saved database passwords are encrypted with AES-GCM using a key derived from a master password with PBKDF2; only ciphertext is written to plugin settings. The key stays in memory only while the vault is unlocked. If the master password is lost, saved passwords cannot be recovered. Credentials supplied in a MongoDB URI are removed from the URI before saving, and passwords are stored through the encrypted credential vault. Prefer read-only MongoDB users and TLS. This prototype does not yet implement cancellation, reusable connection pooling, sortable/exportable result tables, or aggregation SQL.
 
 Only desktop Obsidian is targeted. Do not use this plugin with untrusted vault content or high-privilege database accounts.

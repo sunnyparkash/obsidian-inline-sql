@@ -1,26 +1,70 @@
-import { App, MarkdownPostProcessorContext, Modal, Notice, Plugin, PluginSettingTab, Setting } from 'obsidian';
+import { App, MarkdownPostProcessorContext, Modal, Notice, normalizePath, Plugin, PluginSettingTab, Setting } from 'obsidian';
 import type { SettingDefinition, SettingDefinitionItem } from 'obsidian';
-import { MongoClient } from 'mongodb';
 import mssql from 'mssql';
 import { compileMongoSql } from './compiler/mongodb-compiler';
 import { prepareMssqlQuery } from './compiler/mssql-query';
 import { CredentialVault } from './connections/credential-vault';
-import { validateMongoConnectionUri } from './connections/mongodb-uri';
+import { createMongoClient } from './connections/mongodb-client';
+import { attachMongoDiagnostics } from './connections/mongodb-diagnostics';
+import { resolveMongoUriCredentials, validateMongoConnectionUri, type MongoUriCredentials } from './connections/mongodb-uri';
+import { redactDebugText, summarizeConnectionForDebug, summarizeMongoConnectionForDebug, summarizeResultForDebug } from './debug-logging';
 import { DEFAULT_SETTINGS, DatabaseConnection, PluginSettings } from './types';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+type ConnectionPrefill = { name: string; database?: string };
+type DebugQueryContext = {
+  connection: Record<string, unknown>;
+  query: string;
+  database?: string;
+  collection?: string;
+  secrets: string[];
+};
+type DebugEventLogger = (event: Record<string, unknown>, secrets?: readonly string[]) => Promise<void>;
+
 export default class SqlRunnerPlugin extends Plugin {
   settings: PluginSettings = DEFAULT_SETTINGS;
   private secrets = new Map<string, string>();
   private credentialVault = new CredentialVault();
+  private debugLogWriteQueue: Promise<void> = Promise.resolve();
+
+  appendDebugLog(entry: string): Promise<void> {
+    if (!this.settings.debug) return Promise.resolve();
+    const pluginDirectory = this.manifest.dir ?? `${this.app.vault.configDir}/plugins/${this.manifest.id}`;
+    const logPath = normalizePath(`${pluginDirectory}/debug.log`);
+    const adapter = this.app.vault.adapter;
+    const write = async () => {
+      const previous = await adapter.exists(logPath) ? await adapter.read(logPath) : '';
+      const timestampedEntry = `--- ${new Date().toISOString()} ---\n${entry}`;
+      let contents = `${previous}${previous && !previous.endsWith('\n') ? '\n' : ''}${timestampedEntry}\n`;
+      const maxCharacters = 256 * 1024;
+      if (contents.length > maxCharacters) {
+        const nextEntry = contents.indexOf('\n--- ', contents.length - maxCharacters);
+        contents = nextEntry >= 0 ? contents.slice(nextEntry + 1) : contents.slice(-maxCharacters);
+      }
+      await adapter.write(logPath, contents);
+    };
+    const pendingWrite = this.debugLogWriteQueue.then(write);
+    this.debugLogWriteQueue = pendingWrite.catch((error: unknown) => {
+      const message = error instanceof Error ? error.message : String(error);
+      console.error(`[Inline SQL] Could not write debug log to ${logPath}: ${message}`);
+    });
+    return this.debugLogWriteQueue;
+  }
+
+  async logDebugEvent(event: Record<string, unknown>, secrets: readonly string[] = []) {
+    if (!this.settings.debug) return;
+    const serialized = JSON.stringify(event, null, 2);
+    await this.appendDebugLog(redactDebugText(serialized, secrets));
+  }
 
   async onload() {
     const storedSettings: unknown = await this.loadData();
     this.settings = { ...DEFAULT_SETTINGS, ...(isRecord(storedSettings) ? storedSettings : {}) };
     if (!Array.isArray(this.settings.connections)) this.settings.connections = [];
+    if (typeof this.settings.debug !== 'boolean') this.settings.debug = false;
     if (!this.settings.encryptedCredentials || typeof this.settings.encryptedCredentials !== 'object') this.settings.encryptedCredentials = {};
     let migratedCredentials = false;
     for (const connection of this.settings.connections) {
@@ -41,6 +85,20 @@ export default class SqlRunnerPlugin extends Plugin {
     this.addCommand({ id: 'clear-session-credentials', name: 'Lock password vault and clear session credentials', callback: () => { this.lockCredentialVault(); new Notice('Password vault locked.'); } });
   }
   async saveSettings() { await this.saveData(this.settings); }
+  async addConnection(connection: DatabaseConnection, password: string) {
+    await this.saveSecret(connection.id, password);
+    this.settings.connections.push(connection);
+    await this.saveSettings();
+  }
+  private openAddConnectionForm(name: string, database?: string) {
+    const prefill = { name, database };
+    const onSubmit = (connection: DatabaseConnection, password: string) => this.addConnection(connection, password);
+    const logEvent: DebugEventLogger = (event, secrets) => this.logDebugEvent(event, secrets);
+    new ConnectionTypeModal(this.app, (type) => {
+      if (type === 'mssql') new SqlServerConnectionModal(this.app, onSubmit, logEvent, undefined, '', prefill).open();
+      else new AddConnectionModal(this.app, onSubmit, logEvent, (entry) => this.appendDebugLog(entry), () => this.settings.debug === true, undefined, '', prefill).open();
+    }, name, database).open();
+  }
   get hasCredentialVault() { return !!this.settings.credentialVault; }
   get isCredentialVaultUnlocked() { return this.credentialVault.unlocked; }
   lockCredentialVault() { this.credentialVault.lock(); this.secrets.clear(); }
@@ -117,11 +175,20 @@ export default class SqlRunnerPlugin extends Plugin {
     const executeQuery = async () => {
       let databaseName: string | undefined;
       let dispatchedSql: string | undefined;
+      let debugQueryContext: DebugQueryContext | undefined;
       output.empty(); status.setText('Running…'); run.disabled = true;
       try {
         const name = attrs.connection ?? this.app.metadataCache.getCache(ctx.sourcePath)?.frontmatter?.sqlConnection ?? this.settings.defaultConnection;
-        const connection = this.settings.connections.find((item) => item.name === name && item.enabled);
-        if (!connection) throw new Error('Choose an enabled connection using the connection= option or sqlConnection frontmatter.');
+        if (typeof name !== 'string' || !name.trim()) throw new Error('Choose a connection using the connection= option or sqlConnection frontmatter.');
+        const connectionName = name.trim();
+        const matchingConnections = this.settings.connections.filter((item) => item.name === connectionName);
+        const connection = matchingConnections.find((item) => item.enabled);
+        if (!connection && matchingConnections.length) throw new Error(`Connection "${connectionName}" is disabled. Enable it in plugin settings.`);
+        if (!connection) {
+          this.openAddConnectionForm(connectionName, attrs.db);
+          status.setText(`Connection "${connectionName}" is not configured. Add it, then run this query again.`);
+          return;
+        }
         if (!connection.readOnly) throw new Error('This connection is not marked read-only.');
         const requestedMaxRows = Number(attrs.maxRows);
         const maxRows = Number.isFinite(requestedMaxRows) && requestedMaxRows > 0
@@ -134,6 +201,18 @@ export default class SqlRunnerPlugin extends Plugin {
           if (!connection.server) throw new Error('This SQL Server connection has no server configured. Edit the connection in plugin settings.');
           dispatchedSql = prepareMssqlQuery(sql, maxRows);
           const credential = await this.getSecret(connection.id);
+          debugQueryContext = {
+            connection: summarizeConnectionForDebug(connection, databaseName),
+            query: dispatchedSql,
+            database: databaseName,
+            secrets: [connection.username ?? '', credential]
+          };
+          await this.logDebugEvent({
+            event: 'query-started',
+            connection: debugQueryContext.connection,
+            database: debugQueryContext.database,
+            query: debugQueryContext.query
+          }, debugQueryContext.secrets);
           const timeoutMs = (Number(attrs.timeout) || connection.queryTimeout || 30) * 1000;
           const pool = new mssql.ConnectionPool({
             server: connection.server,
@@ -155,6 +234,13 @@ export default class SqlRunnerPlugin extends Plugin {
             await pool.connect();
             const result = await pool.request().query(dispatchedSql);
             const docs = result.recordset ?? [];
+            await this.logDebugEvent({
+              event: 'query-result',
+              connection: debugQueryContext.connection,
+              database: debugQueryContext.database,
+              query: debugQueryContext.query,
+              ...summarizeResultForDebug(docs)
+            }, debugQueryContext.secrets);
             const durationMs = performance.now() - queryStarted;
             status.setText(`Completed in ${Math.round(durationMs)} ms · ${docs.length} rows`);
             renderTable(output, docs);
@@ -164,27 +250,67 @@ export default class SqlRunnerPlugin extends Plugin {
 
         if (!connection.uri) throw new Error('This MongoDB connection has no URI configured. Edit the connection in plugin settings.');
         const compiled = compileMongoSql(sql, maxRows);
-        if (/@[^/]+@/.test(connection.uri)) throw new Error('Credentials in the connection URI are not supported. Enter credentials in the session credential field.');
-        validateMongoConnectionUri(connection.uri);
         const credential = await this.getSecret(connection.id);
-        const client = new MongoClient(connection.uri, {
+        const mongoCredentials = resolveMongoUriCredentials(connection.uri, connection.username, credential);
+        validateMongoConnectionUri(mongoCredentials.uri);
+        const hasMongoAuth = mongoCredentials.username !== undefined || mongoCredentials.password !== undefined;
+        const client = createMongoClient(mongoCredentials.uri, {
           appName: 'Inline SQL Runner', serverSelectionTimeoutMS: (connection.connectionTimeout ?? 10) * 1000,
-          maxPoolSize: 3, tls: connection.tls,
-          ...(connection.username ? { auth: { username: connection.username, password: credential } } : {})
+          maxPoolSize: 3, tls: connection.tls, serverMonitoringMode: 'poll',
+          ...(hasMongoAuth ? { auth: { username: mongoCredentials.username ?? '', password: mongoCredentials.password ?? '' } } : {})
         });
+        const diagnostics = this.settings.debug
+          ? attachMongoDiagnostics(client, 'query', (entry) => this.appendDebugLog(entry))
+          : undefined;
         const start = performance.now();
         try {
           databaseName = attrs.db || connection.database;
           if (!databaseName) throw new Error('Specify a database with db= in this SQL block or set a default database for the connection.');
+          debugQueryContext = {
+            connection: summarizeConnectionForDebug(connection, databaseName),
+            query: sql,
+            database: databaseName,
+            collection: compiled.collection,
+            secrets: [connection.uri, mongoCredentials.username ?? '', mongoCredentials.password ?? '', credential]
+          };
+          await this.logDebugEvent({
+            event: 'query-started',
+            connection: debugQueryContext.connection,
+            database: debugQueryContext.database,
+            collection: debugQueryContext.collection,
+            query: debugQueryContext.query
+          }, debugQueryContext.secrets);
           const maxTimeMS = (Number(attrs.timeout) || connection.queryTimeout || 30) * 1000;
           const docs = await client.db(databaseName).collection(compiled.collection).aggregate(compiled.pipeline, { maxTimeMS, allowDiskUse: false }).toArray();
+          await this.logDebugEvent({
+            event: 'query-result',
+            connection: debugQueryContext.connection,
+            database: debugQueryContext.database,
+            collection: debugQueryContext.collection,
+            query: debugQueryContext.query,
+            ...summarizeResultForDebug(docs)
+          }, debugQueryContext.secrets);
           const durationMs = performance.now() - start;
           status.setText(`Completed in ${Math.round(durationMs)} ms · ${docs.length} rows`);
           renderTable(output, docs);
+        } catch (error) {
+          if (diagnostics) await diagnostics.logFailure(error, debugQueryContext?.secrets ?? []);
+          throw error;
         } finally { await client.close(); }
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
-        status.setText('Query failed'); output.createEl('div', { cls: 'sql-runner-error', text: message });
+        if (debugQueryContext) {
+          await this.logDebugEvent({
+            event: 'query-failed',
+            connection: debugQueryContext.connection,
+            database: debugQueryContext.database,
+            collection: debugQueryContext.collection,
+            query: debugQueryContext.query,
+            error: message
+          }, debugQueryContext.secrets);
+        }
+        status.setText('Query failed');
+        output.createEl('div', { cls: 'sql-runner-error', text: message });
       }
       finally { run.disabled = false; }
     };
@@ -223,6 +349,10 @@ class ConnectionSettingsTab extends PluginSettingTab {
         heading: 'General settings',
         items: [
           {
+            name: 'Plugin version',
+            desc: `v${this.plugin.manifest.version}`
+          },
+          {
             name: 'Password vault',
             desc: vaultDescription,
             render: (setting) => {
@@ -239,6 +369,11 @@ class ConnectionSettingsTab extends PluginSettingTab {
             name: 'Default connection',
             desc: 'Used when a note has no sqlConnection frontmatter.',
             control: { type: 'text', key: 'defaultConnection', defaultValue: '' }
+          },
+          {
+            name: 'Debug',
+            desc: 'When enabled, logs SQL text and connection endpoints without credentials, plus result row counts and columns (not values), to debug.log.',
+            control: { type: 'toggle', key: 'debug', defaultValue: false }
           }
         ]
       },
@@ -249,13 +384,23 @@ class ConnectionSettingsTab extends PluginSettingTab {
           ...connectionItems,
           {
             name: 'Add MongoDB connection',
-            desc: 'URI credentials are rejected; use a read-only database account.',
-            action: () => new AddConnectionModal(this.app, (connection, password) => this.addConnection(connection, password)).open()
+            desc: 'URI credentials are extracted when saved; separate credential fields override URI values. Use a read-only database account.',
+            action: () => new AddConnectionModal(
+              this.app,
+              (connection, password) => this.addConnection(connection, password),
+              (event, secrets) => this.plugin.logDebugEvent(event, secrets),
+              (entry) => this.plugin.appendDebugLog(entry),
+              () => this.plugin.settings.debug === true
+            ).open()
           },
           {
             name: 'Add SQL Server connection',
             desc: 'Uses encrypted transport and validates the server certificate by default.',
-            action: () => new SqlServerConnectionModal(this.app, (connection, password) => this.addConnection(connection, password)).open()
+            action: () => new SqlServerConnectionModal(
+              this.app,
+              (connection, password) => this.addConnection(connection, password),
+              (event, secrets) => this.plugin.logDebugEvent(event, secrets)
+            ).open()
           }
         ]
       }
@@ -264,21 +409,23 @@ class ConnectionSettingsTab extends PluginSettingTab {
 
   getControlValue(key: string): unknown {
     if (key === 'defaultConnection') return this.plugin.settings.defaultConnection ?? '';
+    if (key === 'debug') return this.plugin.settings.debug === true;
     return undefined;
   }
 
   async setControlValue(key: string, value: unknown): Promise<void> {
-    if (key !== 'defaultConnection' || typeof value !== 'string') {
+    if (key === 'defaultConnection' && typeof value === 'string') {
+      this.plugin.settings.defaultConnection = value || undefined;
+    } else if (key === 'debug' && typeof value === 'boolean') {
+      this.plugin.settings.debug = value;
+    } else {
       throw new Error(`Unsupported setting control "${key}".`);
     }
-    this.plugin.settings.defaultConnection = value || undefined;
     await this.plugin.saveSettings();
   }
 
   private async addConnection(connection: DatabaseConnection, password: string): Promise<void> {
-    await this.plugin.saveSecret(connection.id, password);
-    this.plugin.settings.connections.push(connection);
-    await this.plugin.saveSettings();
+    await this.plugin.addConnection(connection, password);
     this.update();
   }
 
@@ -297,8 +444,9 @@ class ConnectionSettingsTab extends PluginSettingTab {
       await this.plugin.saveSettings();
       this.update();
     };
-    if (connection.type === 'mssql') new SqlServerConnectionModal(this.app, onSubmit, connection, password).open();
-    else new AddConnectionModal(this.app, onSubmit, connection, password).open();
+    const logEvent: DebugEventLogger = (event, secrets) => this.plugin.logDebugEvent(event, secrets);
+    if (connection.type === 'mssql') new SqlServerConnectionModal(this.app, onSubmit, logEvent, connection, password).open();
+    else new AddConnectionModal(this.app, onSubmit, logEvent, (entry) => this.plugin.appendDebugLog(entry), () => this.plugin.settings.debug === true, connection, password).open();
   }
 
   private async deleteConnection(connection: DatabaseConnection): Promise<void> {
@@ -311,6 +459,38 @@ class ConnectionSettingsTab extends PluginSettingTab {
       new Notice(`Could not delete connection: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
+}
+
+class ConnectionTypeModal extends Modal {
+  constructor(
+    app: App,
+    private onSelect: (type: 'mongodb' | 'mssql') => void,
+    private connectionName: string,
+    private database?: string
+  ) { super(app); }
+
+  onOpen() {
+    this.titleEl.setText('Add database connection');
+    const { contentEl } = this;
+    contentEl.empty();
+    const details = [`Connection name: ${this.connectionName}`, ...(this.database ? [`Default database: ${this.database}`] : [])];
+    contentEl.createEl('p', { text: `${details.join(' · ')}. Choose the database type to continue.` });
+    new Setting(contentEl).setName('MongoDB').setDesc('Add a MongoDB connection.').addButton((button) => {
+      button.setButtonText('Continue').setCta().onClick(() => {
+        this.close();
+        this.onSelect('mongodb');
+      });
+    });
+    new Setting(contentEl).setName('SQL Server').setDesc('Add a Microsoft SQL Server connection.').addButton((button) => {
+      button.setButtonText('Continue').onClick(() => {
+        this.close();
+        this.onSelect('mssql');
+      });
+    });
+    new Setting(contentEl).addButton((button) => button.setButtonText('Cancel').onClick(() => this.close()));
+  }
+
+  onClose() { this.contentEl.empty(); }
 }
 
 class PasswordVaultModal extends Modal {
@@ -366,7 +546,14 @@ class SqlServerConnectionModal extends Modal {
   private setSaveDisabled?: (disabled: boolean) => void;
   private testStatus?: HTMLElement;
 
-  constructor(app: App, private onSubmit: (connection: DatabaseConnection, password: string) => Promise<void>, private existing?: DatabaseConnection, existingPassword = '') {
+  constructor(
+    app: App,
+    private onSubmit: (connection: DatabaseConnection, password: string) => Promise<void>,
+    private logDebugEvent: DebugEventLogger,
+    private existing?: DatabaseConnection,
+    existingPassword = '',
+    prefill?: ConnectionPrefill
+  ) {
     super(app);
     if (existing) {
       this.name = existing.name;
@@ -378,6 +565,9 @@ class SqlServerConnectionModal extends Modal {
       this.encrypt = existing.encrypt ?? true;
       this.trustServerCertificate = existing.trustServerCertificate ?? false;
       this.enabled = existing.enabled;
+    } else if (prefill) {
+      this.name = prefill.name;
+      this.database = prefill.database ?? '';
     }
   }
 
@@ -455,17 +645,29 @@ class SqlServerConnectionModal extends Modal {
     this.setSaveDisabled?.(true);
     this.testStatus?.setText('Testing SQL Server connection…');
     const pool = this.buildPool();
+    const connection = {
+      name: this.name,
+      type: 'mssql',
+      server: this.server,
+      port: Number(this.port),
+      database: this.database || undefined,
+      encrypt: this.encrypt,
+      trustServerCertificate: this.trustServerCertificate
+    };
+    const secrets = [this.username, this.password];
+    await this.logDebugEvent({ event: 'connection-test-started', connection }, secrets);
     try {
       await pool.connect();
       await pool.request().query('SELECT 1 AS connection_test');
       if (testRun !== this.testRun) return;
       this.tested = true;
       this.setSaveDisabled?.(false);
+      await this.logDebugEvent({ event: 'connection-test-succeeded', connection }, secrets);
       this.testStatus?.setText('Connection test succeeded. You can save this connection now.');
     } catch (error) {
       if (testRun !== this.testRun) return;
-      let message = error instanceof Error ? error.message : String(error);
-      for (const secret of [this.password]) if (secret) message = message.replaceAll(secret, '[redacted]');
+      const message = redactDebugText(error instanceof Error ? error.message : String(error), secrets);
+      await this.logDebugEvent({ event: 'connection-test-failed', connection, error: message }, secrets);
       this.testStatus?.setText(`Connection test failed: ${message}`);
     } finally { await pool.close().catch(() => {}); }
   }
@@ -486,7 +688,16 @@ class AddConnectionModal extends Modal {
   private setAddDisabled?: (disabled: boolean) => void;
   private testStatus?: HTMLElement;
 
-  constructor(app: App, private onSubmit: (connection: DatabaseConnection, password: string) => Promise<void>, private existing?: DatabaseConnection, existingPassword = '') {
+  constructor(
+    app: App,
+    private onSubmit: (connection: DatabaseConnection, password: string) => Promise<void>,
+    private logDebugEvent: DebugEventLogger,
+    private persistDiagnostic: (entry: string) => Promise<void>,
+    private debugEnabled: () => boolean,
+    private existing?: DatabaseConnection,
+    existingPassword = '',
+    prefill?: ConnectionPrefill
+  ) {
     super(app);
     if (existing) {
       this.name = existing.name;
@@ -496,6 +707,9 @@ class AddConnectionModal extends Modal {
       this.password = existingPassword;
       this.tls = existing.tls ?? false;
       this.enabled = existing.enabled;
+    } else if (prefill) {
+      this.name = prefill.name;
+      this.database = prefill.database ?? '';
     }
   }
 
@@ -505,7 +719,7 @@ class AddConnectionModal extends Modal {
     const { contentEl } = this;
     contentEl.empty();
     new Setting(contentEl).setName('Connection name').addText((text) => text.setPlaceholder('analytics').setValue(this.name).onChange((value) => { this.name = value.trim(); }));
-    new Setting(contentEl).setName('MongoDB URI').setDesc('Do not include a username or password in the URI.').addText((text) => text.setValue(this.uri).onChange((value) => { this.uri = value.trim(); this.invalidateTest(); }));
+    new Setting(contentEl).setName('MongoDB URI').setDesc('Credentials in the URI are accepted and removed when saved. Separate username or password fields override their URI values.').addText((text) => text.setValue(this.uri).onChange((value) => { this.uri = value.trim(); this.invalidateTest(); }));
     new Setting(contentEl).setName('Default database (optional)').setDesc('You can choose a database separately in each SQL block with db=directory.').addText((text) => text.setPlaceholder('Set per query if blank').setValue(this.database).onChange((value) => { this.database = value.trim(); }));
     new Setting(contentEl).setName('Username').addText((text) => text.setPlaceholder('Optional').setValue(this.username).onChange((value) => { this.username = value; this.invalidateTest(); }));
     new Setting(contentEl).setName('Database password').setDesc('Saved encrypted after a successful test. Set and unlock the password vault in settings first.').addText((text) => { text.inputEl.type = 'password'; text.setValue(this.password); text.onChange((value) => { this.password = value; this.invalidateTest(); }); });
@@ -520,10 +734,15 @@ class AddConnectionModal extends Modal {
         if (!this.name || !this.uri) { new Notice('Enter a connection name and MongoDB URI.'); return; }
         if (!this.tested) { new Notice('Test the connection successfully before adding it.'); return; }
         if (!/^mongodb(?:\+srv)?:\/\//i.test(this.uri)) { new Notice('The URI must start with mongodb:// or mongodb+srv://.'); return; }
-        if (/@[^/]+@/.test(this.uri)) { new Notice('Remove the username and password from the URI; enter them in the fields above.'); return; }
-        const connection: DatabaseConnection = { id: this.existing?.id ?? crypto.randomUUID(), name: this.name, type: 'mongodb', uri: this.uri, database: this.database || undefined, username: this.username || undefined, tls: this.tls, readOnly: this.existing?.readOnly ?? true, maxRows: this.existing?.maxRows ?? 500, enabled: this.enabled };
+        let mongoCredentials: MongoUriCredentials;
+        try {
+          mongoCredentials = resolveMongoUriCredentials(this.uri, this.username, this.password);
+          validateMongoConnectionUri(mongoCredentials.uri);
+        }
+        catch (error) { new Notice(error instanceof Error ? error.message : String(error)); return; }
+        const connection: DatabaseConnection = { id: this.existing?.id ?? crypto.randomUUID(), name: this.name, type: 'mongodb', uri: mongoCredentials.uri, database: this.database || undefined, username: mongoCredentials.username, tls: this.tls, readOnly: this.existing?.readOnly ?? true, maxRows: this.existing?.maxRows ?? 500, enabled: this.enabled };
         button.setDisabled(true);
-        try { await this.onSubmit(connection, this.password); this.close(); new Notice(editing ? `Connection “${this.name}” updated.` : `Connection “${this.name}” added.`); }
+        try { await this.onSubmit(connection, mongoCredentials.password ?? ''); this.close(); new Notice(editing ? `Connection “${this.name}” updated.` : `Connection “${this.name}” added.`); }
         catch (error) { new Notice(`Could not save connection: ${error instanceof Error ? error.message : String(error)}`); button.setDisabled(!this.tested); }
       };
       button.onClick(() => { void saveConnection(); });
@@ -542,12 +761,10 @@ class AddConnectionModal extends Modal {
       this.testStatus?.setText('Enter a valid MongoDB URI before testing.');
       return;
     }
-    if (/@[^/]+@/.test(this.uri)) {
-      this.testStatus?.setText('Remove username and password from the URI; enter them in the separate fields.');
-      return;
-    }
+    let mongoCredentials: MongoUriCredentials;
     try {
-      validateMongoConnectionUri(this.uri);
+      mongoCredentials = resolveMongoUriCredentials(this.uri, this.username, this.password);
+      validateMongoConnectionUri(mongoCredentials.uri);
     } catch (error) {
       this.testStatus?.setText(error instanceof Error ? error.message : String(error));
       return;
@@ -556,22 +773,31 @@ class AddConnectionModal extends Modal {
     this.tested = false;
     this.setAddDisabled?.(true);
     this.testStatus?.setText('Testing connection…');
-    const client = new MongoClient(this.uri, {
+    const connection = summarizeMongoConnectionForDebug(this.name, this.uri, this.database || undefined, this.tls, this.enabled);
+    const secrets = [this.uri, mongoCredentials.username ?? '', mongoCredentials.password ?? '', this.username, this.password];
+    await this.logDebugEvent({ event: 'connection-test-started', connection }, secrets);
+    const hasMongoAuth = mongoCredentials.username !== undefined || mongoCredentials.password !== undefined;
+    const client = createMongoClient(mongoCredentials.uri, {
       serverSelectionTimeoutMS: 7000,
       tls: this.tls,
-      ...(this.username ? { auth: { username: this.username, password: this.password } } : {})
+      serverMonitoringMode: 'poll',
+      ...(hasMongoAuth ? { auth: { username: mongoCredentials.username ?? '', password: mongoCredentials.password ?? '' } } : {})
     });
+    const diagnostics = this.debugEnabled() ? attachMongoDiagnostics(client, 'connection-test', this.persistDiagnostic) : undefined;
     try {
       await client.connect();
       await client.db('admin').command({ ping: 1 });
       if (testRun !== this.testRun) return;
       this.tested = true;
       this.setAddDisabled?.(false);
+      await this.logDebugEvent({ event: 'connection-test-succeeded', connection }, secrets);
+      if (diagnostics) await diagnostics.logSuccess(secrets);
       this.testStatus?.setText('Connection test succeeded. You can add this connection now.');
     } catch (error) {
       if (testRun !== this.testRun) return;
-      let message = error instanceof Error ? error.message : String(error);
-      for (const secret of [this.uri, this.username, this.password]) if (secret) message = message.replaceAll(secret, '[redacted]');
+      const message = redactDebugText(error instanceof Error ? error.message : String(error), secrets);
+      await this.logDebugEvent({ event: 'connection-test-failed', connection, error: message }, secrets);
+      if (diagnostics) await diagnostics.logFailure(error, secrets);
       this.testStatus?.setText(`Connection test failed: ${message}`);
     } finally {
       await client.close().catch(() => {});

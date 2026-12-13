@@ -11,8 +11,9 @@ export type QueryResult = { columns: string[]; rows: Record<string, unknown>[]; 
 export type PluginSettings = {
   connections: DatabaseConnection[];
   defaultConnection?: string;
+  debug?: boolean;
   credentialVault?: CredentialVaultMetadata;
   encryptedCredentials?: Record<string, EncryptedCredential>;
 };
-export const DEFAULT_SETTINGS: PluginSettings = { connections: [] };
+export const DEFAULT_SETTINGS: PluginSettings = { connections: [], debug: false };
 
