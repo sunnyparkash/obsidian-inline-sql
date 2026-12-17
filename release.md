@@ -1,5 +1,25 @@
 # Release Notes
 
+## Version 0.1.13
+
+- **Date:** 2026-12-16
+- **Summary:** Add SQL Server authentication options and safer debug diagnostics.
+- **Release type:** Patch
+- **GitHub release:** [Inline SQL Runner 0.1.13](https://github.com/sunnyparkash/obsidian-inline-sql/releases/tag/0.1.13)
+
+### Features
+- Support Windows NTLM and Microsoft Entra ID authentication for SQL Server, including default credentials, service principals, access tokens, and username/password flows.
+- Add a single plugin-folder debug log for connection and query diagnostics.
+
+### Improvements
+- Document explicit NTLM credentials and Entra authentication constraints.
+- Cap debug logs at 256 KB and separate credential-safe connection summaries from SQL and result summaries.
+- Expand SQL Server authentication configuration coverage.
+
+### Fixes
+- Redact debug output while preserving connection endpoints, SQL text, row counts, column names, and MongoDB handshake diagnostics.
+- Reject incomplete SQL Server authentication settings before attempting a connection.
+
 ## Version 0.1.12
 
 - **Date:** 2026-12-12

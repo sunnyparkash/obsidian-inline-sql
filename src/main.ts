@@ -4,6 +4,7 @@ import mssql from 'mssql';
 import { compileMongoSql } from './compiler/mongodb-compiler';
 import { prepareMssqlQuery } from './compiler/mssql-query';
 import { CredentialVault } from './connections/credential-vault';
+import { buildMssqlAuthenticationConfig } from './connections/mssql-authentication';
 import { createMongoClient } from './connections/mongodb-client';
 import { attachMongoDiagnostics } from './connections/mongodb-diagnostics';
 import { DEFAULT_ENVIRONMENT, DEFAULT_ENVIRONMENT_COLOR, findConnectionByGroupEnvironment, findConnectionByName, getConnectionDisplayName, getGroupEnvironments, isValidEnvironmentColor, parseGroupedConnectionName } from './connections/grouping';
@@ -16,7 +17,7 @@ import { mergeSqlBlockOptions, parseSqlBlockOptions } from './sql-block-options'
 import { StoredResultCache } from './stored-result-cache';
 import { findMissingStoredResults, scanStoredResultReferences } from './stored-result-references';
 import { rewriteMssqlStoredResults } from './stored-result-rewriter';
-import { DEFAULT_SETTINGS, DatabaseConnection, PluginSettings } from './types';
+import { DEFAULT_SETTINGS, DatabaseConnection, MssqlAuthenticationType, PluginSettings } from './types';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -32,6 +33,18 @@ type DebugQueryContext = {
   secrets: string[];
 };
 type DebugEventLogger = (event: Record<string, unknown>, secrets?: readonly string[]) => Promise<void>;
+const MSSQL_AUTHENTICATION_OPTIONS: { value: MssqlAuthenticationType; label: string }[] = [
+  { value: 'sql', label: 'SQL Server login' },
+  { value: 'windows-ntlm', label: 'Windows login (NTLM)' },
+  { value: 'entra-default', label: 'Microsoft Entra ID (default credentials)' },
+  { value: 'entra-service-principal', label: 'Microsoft Entra ID (service principal)' },
+  { value: 'entra-access-token', label: 'Microsoft Entra ID (access token)' },
+  { value: 'entra-username-password', label: 'Microsoft Entra ID (username and password)' }
+];
+
+function isMssqlAuthenticationType(value: string): value is MssqlAuthenticationType {
+  return MSSQL_AUTHENTICATION_OPTIONS.some((option) => option.value === value);
+}
 
 function addConnectionIdentitySettings(
   contentEl: HTMLElement,
@@ -245,8 +258,8 @@ export default class SqlRunnerPlugin extends Plugin {
       await this.saveSettings();
       return;
     }
-    if (!this.settings.credentialVault) throw new Error('Set a master password in plugin settings before saving database passwords.');
-    if (!this.credentialVault.unlocked) throw new Error('Unlock the password vault in plugin settings before saving database passwords.');
+    if (!this.settings.credentialVault) throw new Error('Set a master password in plugin settings before saving database credentials.');
+    if (!this.credentialVault.unlocked) throw new Error('Unlock the password vault in plugin settings before saving database credentials.');
     const encrypted = await this.credentialVault.encrypt(password);
     this.settings.encryptedCredentials ??= {};
     this.settings.encryptedCredentials[id] = encrypted;
@@ -510,11 +523,12 @@ export default class SqlRunnerPlugin extends Plugin {
           if (!connection.server) throw new Error('This SQL Server connection has no server configured. Edit the connection in plugin settings.');
           dispatchedSql = prepareMssqlQuery(rewriteMssqlStoredResults(queryToRun, storedResults), maxRows);
           const credential = await this.getSecret(connection.id);
+          const authenticationConfig = buildMssqlAuthenticationConfig(connection, credential);
           debugQueryContext = {
             connection: summarizeConnectionForDebug(connection, databaseName),
             query: queryToRun,
             database: databaseName,
-            secrets: [connection.username ?? '', credential]
+            secrets: [connection.username ?? '', connection.domain ?? '', connection.clientId ?? '', connection.tenantId ?? '', credential]
           };
           await this.logDebugEvent({
             event: 'query-started',
@@ -527,8 +541,7 @@ export default class SqlRunnerPlugin extends Plugin {
             server: connection.server,
             port: connection.port || 1433,
             database: databaseName,
-            user: connection.username,
-            password: credential,
+            ...authenticationConfig,
             connectionTimeout: (connection.connectionTimeout || 10) * 1000,
             requestTimeout: timeoutMs,
             options: {
@@ -728,10 +741,10 @@ class ConnectionSettingsTab extends PluginSettingTab {
   constructor(app: App, private plugin: SqlRunnerPlugin) { super(app, plugin); }
   getSettingDefinitions(): SettingDefinitionItem[] {
     const vaultDescription = !this.plugin.hasCredentialVault
-      ? 'Not configured. Set a master password to save encrypted database passwords.'
+      ? 'Not configured. Set a master password to save encrypted database credentials.'
       : this.plugin.isCredentialVaultUnlocked
         ? 'Unlocked for this Obsidian session.'
-        : 'Locked. Unlock it to use or edit saved passwords.';
+        : 'Locked. Unlock it to use or edit saved credentials.';
     const connectionItems: SettingDefinition[] = this.plugin.settings.connections.map((connection) => ({
       name: getConnectionDisplayName(connection),
       desc: `${connection.type === 'mssql' ? 'SQL Server' : 'MongoDB'} connection.${getConnectionGroupLabel(connection) ? ` Group ${getConnectionGroupLabel(connection)}.` : ''}`,
@@ -798,7 +811,7 @@ class ConnectionSettingsTab extends PluginSettingTab {
           },
           {
             name: 'Add SQL Server connection',
-            desc: 'Uses encrypted transport and validates the server certificate by default.',
+            desc: 'Supports SQL, Windows NTLM, and Microsoft Entra authentication. Uses encrypted transport and validates the server certificate by default.',
             action: () => new SqlServerConnectionModal(
               this.app,
               (connection, password) => this.addConnection(connection, password),
@@ -947,7 +960,11 @@ class SqlServerConnectionModal extends Modal {
   private server = '';
   private port = '1433';
   private database = '';
+  private authentication: MssqlAuthenticationType = 'sql';
   private username = '';
+  private domain = '';
+  private clientId = '';
+  private tenantId = '';
   private password = '';
   private encrypt = true;
   private trustServerCertificate = false;
@@ -956,6 +973,7 @@ class SqlServerConnectionModal extends Modal {
   private testRun = 0;
   private setSaveDisabled?: (disabled: boolean) => void;
   private testStatus?: HTMLElement;
+  private authenticationSettings?: HTMLElement;
 
   constructor(
     app: App,
@@ -974,7 +992,11 @@ class SqlServerConnectionModal extends Modal {
       this.server = existing.server ?? '';
       this.port = String(existing.port ?? 1433);
       this.database = existing.database ?? '';
+      this.authentication = existing.mssqlAuthentication ?? 'sql';
       this.username = existing.username ?? '';
+      this.domain = existing.domain ?? '';
+      this.clientId = existing.clientId ?? '';
+      this.tenantId = existing.tenantId ?? '';
       this.password = existingPassword;
       this.encrypt = existing.encrypt ?? true;
       this.trustServerCertificate = existing.trustServerCertificate ?? false;
@@ -1001,8 +1023,17 @@ class SqlServerConnectionModal extends Modal {
     new Setting(contentEl).setName('Server').setDesc('Host name or IP address.').addText((text) => text.setPlaceholder('sql.example.com').setValue(this.server).onChange((value) => { this.server = value.trim(); this.invalidateTest(); }));
     new Setting(contentEl).setName('Port').addText((text) => text.setPlaceholder('1433').setValue(this.port).onChange((value) => { this.port = value.trim(); this.invalidateTest(); }));
     new Setting(contentEl).setName('Default database (optional)').setDesc('You can select a database per SQL block with db=directory.').addText((text) => text.setValue(this.database).onChange((value) => { this.database = value.trim(); this.invalidateTest(); }));
-    new Setting(contentEl).setName('SQL login username').addText((text) => text.setValue(this.username).onChange((value) => { this.username = value; this.invalidateTest(); }));
-    new Setting(contentEl).setName('Password').setDesc('Encrypted with the password vault master password when saved.').addText((text) => { text.inputEl.type = 'password'; text.setValue(this.password); text.onChange((value) => { this.password = value; this.invalidateTest(); }); });
+    new Setting(contentEl).setName('Authentication type').addDropdown((dropdown) => {
+      for (const option of MSSQL_AUTHENTICATION_OPTIONS) dropdown.addOption(option.value, option.label);
+      dropdown.setValue(this.authentication).onChange((value) => {
+        if (!isMssqlAuthenticationType(value)) return;
+        this.authentication = value;
+        this.invalidateTest();
+        this.renderAuthenticationSettings();
+      });
+    });
+    this.authenticationSettings = contentEl.createDiv();
+    this.renderAuthenticationSettings();
     new Setting(contentEl).setName('Encrypt connection').setDesc('Enabled by default; server certificates are validated.').addToggle((toggle) => toggle.setValue(this.encrypt).onChange((value) => { this.encrypt = value; this.invalidateTest(); }));
     new Setting(contentEl).setName('Trust server certificate').setDesc('Only enable for a server using a self-signed certificate you trust.').addToggle((toggle) => toggle.setValue(this.trustServerCertificate).onChange((value) => { this.trustServerCertificate = value; this.invalidateTest(); }));
     new Setting(contentEl).setName('Connection enabled').addToggle((toggle) => toggle.setValue(this.enabled).onChange((value) => { this.enabled = value; }));
@@ -1016,17 +1047,19 @@ class SqlServerConnectionModal extends Modal {
         if (!identity?.name) { new Notice('Enter a connection name.'); return; }
         this.name = identity.name;
         const port = Number(this.port);
-        if (!this.name || !this.server || !this.username) { new Notice('Enter a connection name, server, and SQL login username.'); return; }
+        if (!this.name || !this.server) { new Notice('Enter a connection name and server.'); return; }
         if (!Number.isInteger(port) || port < 1 || port > 65535) { new Notice('Enter a valid TCP port from 1 to 65535.'); return; }
+        try { buildMssqlAuthenticationConfig(this.getAuthenticationConnection(), this.getCredentialSecret()); }
+        catch (error) { new Notice(error instanceof Error ? error.message : String(error)); return; }
         if (!this.tested) { new Notice('Test the connection successfully before saving it.'); return; }
         const connection: DatabaseConnection = {
           id: this.existing?.id ?? crypto.randomUUID(), type: 'mssql', ...identity,
-          server: this.server, port, database: this.database || undefined, username: this.username || undefined,
+          server: this.server, port, database: this.database || undefined, ...this.getAuthenticationConnection(),
           encrypt: this.encrypt, trustServerCertificate: this.trustServerCertificate,
           readOnly: true, maxRows: this.existing?.maxRows ?? 500, enabled: this.enabled
         };
         button.setDisabled(true);
-        try { await this.onSubmit(connection, this.password); this.close(); new Notice(editing ? `Connection “${this.name}” updated.` : `Connection “${this.name}” added.`); }
+        try { await this.onSubmit(connection, this.getCredentialSecret()); this.close(); new Notice(editing ? `Connection “${this.name}” updated.` : `Connection “${this.name}” added.`); }
         catch (error) { new Notice(`Could not save SQL Server connection: ${error instanceof Error ? error.message : String(error)}`); button.setDisabled(!this.tested); }
       };
       button.onClick(() => { void saveConnection(); });
@@ -1039,8 +1072,7 @@ class SqlServerConnectionModal extends Modal {
       server: this.server,
       port,
       ...(this.database ? { database: this.database } : {}),
-      user: this.username,
-      password: this.password,
+      ...buildMssqlAuthenticationConfig(this.getAuthenticationConnection(), this.getCredentialSecret()),
       connectionTimeout: 7000,
       requestTimeout: 7000,
       options: { encrypt: this.encrypt, trustServerCertificate: this.trustServerCertificate, appName: 'Inline SQL Runner' },
@@ -1057,13 +1089,18 @@ class SqlServerConnectionModal extends Modal {
 
   private async testConnection() {
     const identity = this.getConnectionIdentity?.();
-    if (!identity?.name || !this.server || !this.username) {
-      this.testStatus?.setText('Enter a connection name, server, and SQL login username first.');
+    if (!identity?.name || !this.server) {
+      this.testStatus?.setText('Enter a connection name and server first.');
       return;
     }
     this.name = identity.name;
     if (!Number.isInteger(Number(this.port)) || Number(this.port) < 1 || Number(this.port) > 65535) {
       this.testStatus?.setText('Enter a valid TCP port from 1 to 65535.');
+      return;
+    }
+    try { buildMssqlAuthenticationConfig(this.getAuthenticationConnection(), this.getCredentialSecret()); }
+    catch (error) {
+      this.testStatus?.setText(error instanceof Error ? error.message : String(error));
       return;
     }
     const testRun = ++this.testRun;
@@ -1079,10 +1116,11 @@ class SqlServerConnectionModal extends Modal {
       server: this.server,
       port: Number(this.port),
       database: this.database || undefined,
+      authentication: this.authentication,
       encrypt: this.encrypt,
       trustServerCertificate: this.trustServerCertificate
     };
-    const secrets = [this.username, this.password];
+    const secrets = [this.username, this.domain, this.clientId, this.tenantId, this.getCredentialSecret()];
     await this.logDebugEvent({ event: 'connection-test-started', connection }, secrets);
     try {
       await pool.connect();
@@ -1098,6 +1136,58 @@ class SqlServerConnectionModal extends Modal {
       await this.logDebugEvent({ event: 'connection-test-failed', connection, error: message }, secrets);
       this.testStatus?.setText(`Connection test failed: ${message}`);
     } finally { await pool.close().catch(() => {}); }
+  }
+
+  private getAuthenticationConnection(): Pick<DatabaseConnection, 'mssqlAuthentication' | 'username' | 'domain' | 'clientId' | 'tenantId'> {
+    const usesUsername = this.authentication === 'sql' || this.authentication === 'windows-ntlm' || this.authentication === 'entra-username-password';
+    return {
+      mssqlAuthentication: this.authentication,
+      username: usesUsername ? this.username : undefined,
+      domain: this.authentication === 'windows-ntlm' ? this.domain : undefined,
+      clientId: this.authentication === 'entra-default' || this.authentication === 'entra-service-principal' || this.authentication === 'entra-username-password' ? this.clientId : undefined,
+      tenantId: this.authentication === 'entra-service-principal' || this.authentication === 'entra-username-password' ? this.tenantId : undefined
+    };
+  }
+
+  private getCredentialSecret(): string {
+    return this.authentication === 'entra-default' ? '' : this.password;
+  }
+
+  private renderAuthenticationSettings() {
+    const container = this.authenticationSettings;
+    if (!container) return;
+    container.empty();
+    if (this.authentication === 'sql' || this.authentication === 'windows-ntlm' || this.authentication === 'entra-username-password') {
+      const usernameLabel = this.authentication === 'sql'
+        ? 'SQL login username'
+        : this.authentication === 'windows-ntlm' ? 'Windows username' : 'Microsoft Entra username';
+      new Setting(container).setName(usernameLabel).addText((text) => text.setValue(this.username).onChange((value) => { this.username = value; this.invalidateTest(); }));
+    }
+    if (this.authentication === 'windows-ntlm') {
+      new Setting(container).setName('Windows domain').setDesc('NTLM credentials are supplied explicitly; this does not use the current Windows user.').addText((text) => text.setValue(this.domain).onChange((value) => { this.domain = value; this.invalidateTest(); }));
+    }
+    if (this.authentication === 'entra-default') {
+      new Setting(container).setName('Client ID (optional)').setDesc('Uses the Microsoft Entra default credential chain available to Obsidian, such as Azure CLI, environment credentials, or managed identity.').addText((text) => text.setValue(this.clientId).onChange((value) => { this.clientId = value; this.invalidateTest(); }));
+    }
+    if (this.authentication === 'entra-service-principal' || this.authentication === 'entra-username-password') {
+      new Setting(container).setName('Application (client) ID').addText((text) => text.setValue(this.clientId).onChange((value) => { this.clientId = value; this.invalidateTest(); }));
+      new Setting(container).setName('Tenant ID').addText((text) => text.setValue(this.tenantId).onChange((value) => { this.tenantId = value; this.invalidateTest(); }));
+    }
+    if (this.authentication !== 'entra-default') {
+      const secretLabel = this.authentication === 'entra-service-principal'
+        ? 'Client secret'
+        : this.authentication === 'entra-access-token' ? 'Access token' : this.authentication === 'entra-username-password' ? 'Microsoft Entra password' : 'Password';
+      const secretDescription = this.authentication === 'entra-access-token'
+        ? 'Tokens expire and must be replaced manually. Encrypted with the password vault master password when saved.'
+        : this.authentication === 'entra-username-password'
+          ? 'This legacy password flow may be blocked by MFA or tenant policy. Encrypted with the password vault master password when saved.'
+          : 'Encrypted with the password vault master password when saved.';
+      new Setting(container).setName(secretLabel).setDesc(secretDescription).addText((text) => {
+        text.inputEl.type = 'password';
+        text.setValue(this.password);
+        text.onChange((value) => { this.password = value; this.invalidateTest(); });
+      });
+    }
   }
 
   onClose() { this.contentEl.empty(); this.password = ''; }

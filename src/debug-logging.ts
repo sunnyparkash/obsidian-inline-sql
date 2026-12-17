@@ -48,6 +48,7 @@ export function summarizeConnectionForDebug(connection: DatabaseConnection, data
     ...common,
     server: connection.server,
     port: connection.port ?? 1433,
+    authentication: connection.mssqlAuthentication ?? 'sql',
     encrypt: connection.encrypt ?? true,
     trustServerCertificate: connection.trustServerCertificate ?? false
   };
